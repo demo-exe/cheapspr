@@ -113,6 +113,10 @@ pub fn http_client() -> reqwest::Client {
 impl Engine {
     pub fn new(cfg: Config, notifier: Notifier) -> Result<Arc<Engine>> {
         let db = Db::open(&cfg.db_path())?;
+        Self::from_db(cfg, db, notifier)
+    }
+
+    pub(crate) fn from_db(cfg: Config, db: Db, notifier: Notifier) -> Result<Arc<Engine>> {
         let dict = Dictionary::load(&db, &cfg)?;
         let http = http_client();
         let asr = Asr::new(&cfg, http.clone());

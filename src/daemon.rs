@@ -66,7 +66,7 @@ pub struct Response {
 #[allow(clippy::large_enum_variant)]
 enum State {
     Idle,
-    Recording { mode: Mode, rec: Recording, ctx: WindowCtx },
+    Recording { id: u64, mode: Mode, rec: Recording, ctx: WindowCtx },
     Processing { mode: Mode },
 }
 
@@ -80,6 +80,7 @@ struct LastOutput {
 pub struct Daemon {
     engine: Arc<Engine>,
     state: Mutex<State>,
+    next_recording_id: std::sync::atomic::AtomicU64,
     last: Mutex<Option<LastOutput>>,
     status: watch::Sender<Status>,
     quit: mpsc::UnboundedSender<()>,
@@ -145,7 +146,8 @@ impl Daemon {
         }
         let ctx = desktop::focused_window(self.cfg()).await;
         let rec = Recording::start(&self.cfg().recorder).await?;
-        *st = State::Recording { mode, rec, ctx };
+        let id = self.next_recording_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *st = State::Recording { id, mode, rec, ctx };
         drop(st);
         crate::sound::play(self.cfg(), crate::sound::Cue::Start);
         self.set_status(Status::Recording { mode });
@@ -157,19 +159,21 @@ impl Daemon {
         let max = self.cfg().recorder.max_seconds.max(5);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(max)).await;
-            let still = matches!(*me.state.lock().await, State::Recording { .. });
-            if still {
-                let _ = me.stop().await;
-            }
+            let _ = me.stop_recording(Some(id)).await;
         });
         Ok(format!("recording ({mode})"))
     }
 
     async fn stop(self: &Arc<Self>) -> Result<String> {
+        self.stop_recording(None).await
+    }
+
+    /// Stop the active recording; with `only`, do nothing unless it is the one with that id.
+    async fn stop_recording(self: &Arc<Self>, only: Option<u64>) -> Result<String> {
         let mut st = self.state.lock().await;
         let prev = std::mem::replace(&mut *st, State::Idle);
         let (mode, rec, ctx) = match prev {
-            State::Recording { mode, rec, ctx } => (mode, rec, ctx),
+            State::Recording { id, mode, rec, ctx } if only.is_none_or(|o| o == id) => (mode, rec, ctx),
             other => {
                 *st = other;
                 return Ok("not recording".into());
@@ -401,6 +405,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let daemon = Arc::new(Daemon {
         engine: engine.clone(),
         state: Mutex::new(State::Idle),
+        next_recording_id: Default::default(),
         last: Mutex::new(None),
         status: status_tx,
         quit: quit_tx,
@@ -518,5 +523,34 @@ mod tests {
         assert!(matches!(r, Request::Toggle { mode: Mode::Fixup }));
         assert_eq!(serde_json::to_string(&Request::Cancel).unwrap(), r#"{"cmd":"cancel"}"#);
         assert_eq!(char_len("ab\r\nc"), 4);
+    }
+
+    #[tokio::test]
+    async fn safety_timer_only_stops_its_own_recording() {
+        let mut cfg = Config::default();
+        cfg.sounds.enabled = false;
+        cfg.daemon.notifications = false;
+        cfg.daemon.window_provider = "none".into();
+        cfg.recorder.command = vec!["sleep".into(), "60".into()];
+        let (status, _status_rx) = watch::channel(Status::Idle);
+        let (quit, _quit_rx) = mpsc::unbounded_channel();
+        let d = Arc::new(Daemon {
+            engine: Engine::from_db(cfg, crate::db::Db::open_in_memory().unwrap(), Arc::new(|_, _| {})).unwrap(),
+            state: Mutex::new(State::Idle),
+            next_recording_id: Default::default(),
+            last: Mutex::new(None),
+            status,
+            quit,
+            warned_no_llm: Default::default(),
+        });
+
+        d.start(Mode::Dictate).await.unwrap();
+        d.cancel().await.unwrap();
+        d.start(Mode::Dictate).await.unwrap();
+
+        d.stop_recording(Some(0)).await.unwrap();
+        assert!(matches!(*d.state.lock().await, State::Recording { id: 1, .. }));
+        d.stop_recording(Some(1)).await.unwrap();
+        assert!(!matches!(*d.state.lock().await, State::Recording { .. }));
     }
 }
