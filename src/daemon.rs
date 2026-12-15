@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::desktop::{self, Delivery};
 use crate::engine::{Depth, Engine, WindowCtx};
 use crate::recorder::Recording;
+use crate::sound::{self, Cue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,7 +67,7 @@ pub struct Response {
 #[allow(clippy::large_enum_variant)]
 enum State {
     Idle,
-    Recording { id: u64, mode: Mode, rec: Recording, ctx: WindowCtx },
+    Recording { id: u64, mode: Mode, rec: Recording, ctx: WindowCtx, cues: Option<sound::Session> },
     Processing { mode: Mode },
 }
 
@@ -147,9 +148,9 @@ impl Daemon {
         let ctx = desktop::focused_window(self.cfg()).await;
         let rec = Recording::start(&self.cfg().recorder).await?;
         let id = self.next_recording_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *st = State::Recording { id, mode, rec, ctx };
+        let cues = sound::Session::start(self.cfg());
+        *st = State::Recording { id, mode, rec, ctx, cues };
         drop(st);
-        crate::sound::play(self.cfg(), crate::sound::Cue::Start);
         self.set_status(Status::Recording { mode });
         if self.cfg().daemon.notify_recording {
             self.notify(if mode == Mode::Fixup { "Recording fixup…" } else { "Recording…" }, "Press the key again to stop");
@@ -172,8 +173,8 @@ impl Daemon {
     async fn stop_recording(self: &Arc<Self>, only: Option<u64>) -> Result<String> {
         let mut st = self.state.lock().await;
         let prev = std::mem::replace(&mut *st, State::Idle);
-        let (mode, rec, ctx) = match prev {
-            State::Recording { id, mode, rec, ctx } if only.is_none_or(|o| o == id) => (mode, rec, ctx),
+        let (mode, rec, ctx, cues) = match prev {
+            State::Recording { id, mode, rec, ctx, cues } if only.is_none_or(|o| o == id) => (mode, rec, ctx, cues),
             other => {
                 *st = other;
                 return Ok("not recording".into());
@@ -181,7 +182,9 @@ impl Daemon {
         };
         *st = State::Processing { mode };
         drop(st);
-        crate::sound::play(self.cfg(), crate::sound::Cue::Stop);
+        if let Some(c) = cues {
+            c.finish(self.cfg(), Cue::Stop);
+        }
         self.set_status(Status::Processing { mode });
         let me = Arc::clone(self);
         tokio::spawn(async move {
@@ -213,10 +216,12 @@ impl Daemon {
         let mut st = self.state.lock().await;
         let prev = std::mem::replace(&mut *st, State::Idle);
         match prev {
-            State::Recording { rec, .. } => {
+            State::Recording { rec, cues, .. } => {
                 drop(st);
                 rec.cancel().await;
-                crate::sound::play(self.cfg(), crate::sound::Cue::Cancel);
+                if let Some(c) = cues {
+                    c.finish(self.cfg(), Cue::Cancel);
+                }
                 self.set_status(Status::Idle);
                 Ok("cancelled".into())
             }

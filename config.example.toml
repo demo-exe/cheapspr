@@ -99,6 +99,7 @@ log_filter = "info,cheapspr=debug"
 [sounds]                 # short beeps when recording starts / stops / is cancelled
 enabled = true
 volume = 0.25            # built-in cues, 0-1
+wake_ms = 400            # wait for a sleeping output (Bluetooth) before the start beep; raise it if beeps are cut off
 start = ""               # custom WAV files (empty = built-in)
 stop = ""
 cancel = ""

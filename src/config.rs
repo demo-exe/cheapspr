@@ -32,6 +32,8 @@ pub struct SoundsConfig {
     pub enabled: bool,
     /// Volume of the built-in cues (0-1).
     pub volume: f32,
+    /// Time the audio output gets to wake up before the start cue. Recording is already running.
+    pub wake_ms: u64,
     /// Custom WAV files instead of the built-in cues (empty = built-in).
     pub start: String,
     pub stop: String,
@@ -40,7 +42,7 @@ pub struct SoundsConfig {
 
 impl Default for SoundsConfig {
     fn default() -> Self {
-        Self { enabled: true, volume: 0.25, start: String::new(), stop: String::new(), cancel: String::new() }
+        Self { enabled: true, volume: 0.25, wake_ms: 400, start: String::new(), stop: String::new(), cancel: String::new() }
     }
 }
 

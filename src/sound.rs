@@ -3,9 +3,13 @@
 //! Built-in cues are synthesized and written to `$XDG_RUNTIME_DIR` on first use, then played
 //! with pw-play / paplay / aplay. Custom WAV files can be set in `[sounds]`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::time::Duration;
+
+use tokio::process::Command;
+use tokio::sync::oneshot;
 
 use crate::audio::{encode_wav, Audio, SAMPLE_RATE};
 use crate::config::{expand_tilde, Config};
@@ -37,33 +41,105 @@ impl Cue {
     }
 }
 
-/// Play the cue without waiting for it. Failures are only logged.
-pub fn play(cfg: &Config, cue: Cue) {
-    let s = &cfg.sounds;
-    if !s.enabled {
-        return;
+/// Cues of one recording. An idle sink is suspended after a few seconds, and the device
+/// (Bluetooth headsets above all) swallows the first few hundred ms after waking up, which is
+/// longer than a cue. A silent stream keeps it awake from the start cue to the end cue.
+pub struct Session {
+    end: oneshot::Sender<PathBuf>,
+}
+
+impl Session {
+    /// Wake the output and play the start cue, in the background. Failures are only logged.
+    /// Dropping the session without `finish` releases the output silently.
+    pub fn start(cfg: &Config) -> Option<Session> {
+        if !cfg.sounds.enabled {
+            return None;
+        }
+        let player = player()?;
+        let start = cue_path(cfg, Cue::Start);
+        let wake = Duration::from_millis(cfg.sounds.wake_ms);
+        let (end, end_rx) = oneshot::channel::<PathBuf>();
+        tokio::spawn(async move {
+            // Held until the end cue has been played (kill_on_drop).
+            let _keep_awake = match player.silence.map(|args| command(player.cmd, args).spawn()) {
+                Some(Ok(child)) => {
+                    tokio::time::sleep(wake).await;
+                    Some(child)
+                }
+                Some(Err(e)) => {
+                    tracing::debug!("keeping the audio output awake: {e}");
+                    None
+                }
+                None => None,
+            };
+            if let Some(path) = start {
+                play(player, &path).await;
+            }
+            if let Ok(path) = end_rx.await {
+                play(player, &path).await;
+            }
+        });
+        Some(Session { end })
     }
+
+    /// Play the closing cue (after the start cue, if that is still pending) and release the output.
+    pub fn finish(self, cfg: &Config, cue: Cue) {
+        if let Some(path) = cue_path(cfg, cue) {
+            let _ = self.end.send(path);
+        }
+    }
+}
+
+fn cue_path(cfg: &Config, cue: Cue) -> Option<PathBuf> {
+    let s = &cfg.sounds;
     let custom = match cue {
         Cue::Start => &s.start,
         Cue::Stop => &s.stop,
         Cue::Cancel => &s.cancel,
     };
-    let path = if custom.is_empty() { builtin(cue, s.volume) } else { Some(expand_tilde(custom)) };
-    let (Some(path), Some(player)) = (path, player()) else { return };
-    let mut cmd = tokio::process::Command::new(player[0]);
-    cmd.args(&player[1..]).arg(&path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    tokio::spawn(async move {
-        if let Err(e) = cmd.status().await {
-            tracing::debug!("playing {}: {e}", path.display());
-        }
-    });
+    if custom.is_empty() { builtin(cue, s.volume) } else { Some(expand_tilde(custom)) }
 }
 
-fn player() -> Option<&'static [&'static str]> {
-    static P: OnceLock<Option<&'static [&'static str]>> = OnceLock::new();
+fn command(cmd: &str, args: &[&str]) -> Command {
+    let mut c = Command::new(cmd);
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    c
+}
+
+async fn play(player: &Player, path: &Path) {
+    match command(player.cmd, player.args).arg(path).status().await {
+        Ok(s) if s.success() => {}
+        Ok(s) => tracing::debug!("playing {}: {} {s}", path.display(), player.cmd),
+        Err(e) => tracing::debug!("playing {}: {e}", path.display()),
+    }
+}
+
+struct Player {
+    cmd: &'static str,
+    args: &'static [&'static str],
+    /// Arguments that play endless silence.
+    silence: Option<&'static [&'static str]>,
+}
+
+const PLAYERS: &[Player] = &[
+    Player {
+        cmd: "pw-play",
+        args: &[],
+        silence: Some(&["--raw", "--rate", "48000", "--channels", "2", "--format", "s16", "/dev/zero"]),
+    },
+    Player {
+        cmd: "paplay",
+        args: &[],
+        silence: Some(&["--raw", "--rate=48000", "--channels=2", "--format=s16le", "/dev/zero"]),
+    },
+    // No silent stream: without a mixer it would hold the device and block the cues.
+    Player { cmd: "aplay", args: &["-q"], silence: None },
+];
+
+fn player() -> Option<&'static Player> {
+    static P: OnceLock<Option<&'static Player>> = OnceLock::new();
     *P.get_or_init(|| {
-        const CANDIDATES: &[&[&str]] = &[&["pw-play"], &["paplay"], &["aplay", "-q"]];
-        let p = CANDIDATES.iter().copied().find(|c| which(c[0]));
+        let p = PLAYERS.iter().find(|p| which(p.cmd));
         if p.is_none() {
             tracing::warn!("no audio player (pw-play, paplay, aplay): sound cues disabled");
         }
@@ -99,4 +175,20 @@ fn synth(cue: Cue, volume: f32) -> Audio {
         samples.extend(std::iter::repeat_n(0.0, (sr * 0.015) as usize));
     }
     Audio { samples }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plays to the default output: `cargo test --lib sound -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn session_plays_both_cues() {
+        let cfg = Config::default();
+        let s = Session::start(&cfg).expect("sounds enabled and a player installed");
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        s.finish(&cfg, Cue::Stop);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
