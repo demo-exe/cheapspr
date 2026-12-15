@@ -14,7 +14,7 @@ use crate::audio::{trim_silence, Audio};
 use crate::config::Config;
 use crate::db::{Db, Dictation, Term};
 use crate::dict::{self, Annotation, Dictionary};
-use crate::llm::openrouter::OpenRouter;
+use crate::llm::Llm;
 use crate::trace::Trace;
 use crate::llm::correct::{self, Correction, CorrectInput};
 use crate::llm::fixup::{self, FixupInput, FixupOutcome, Toolbox, UpsertInput};
@@ -95,7 +95,7 @@ pub struct Engine {
     db: Mutex<Db>,
     dict: RwLock<Dictionary>,
     asr: Asr,
-    llm: OpenRouter,
+    llm: Llm,
     notifier: Notifier,
     last_toml: Mutex<Option<String>>,
 }
@@ -120,7 +120,7 @@ impl Engine {
         let dict = Dictionary::load(&db, &cfg)?;
         let http = http_client();
         let asr = Asr::new(&cfg, http.clone());
-        let llm = OpenRouter::new(http, &cfg.llm.base_url, cfg.llm_key(), cfg.llm.providers.clone());
+        let llm = Llm::new(&cfg, http);
         Ok(Arc::new(Engine {
             cfg,
             db: Mutex::new(db),
@@ -146,8 +146,24 @@ impl Engine {
         (self.notifier)(title, body)
     }
 
-    pub fn has_llm(&self) -> bool {
-        self.llm.has_key()
+    /// Why the correction stage cannot run, or None when it can.
+    pub fn correct_unavailable(&self) -> Option<&'static str> {
+        self.llm.unavailable(self.cfg.llm.correct.backend)
+    }
+
+    /// Why fixups cannot run, or None when they can.
+    pub fn fixup_unavailable(&self) -> Option<&'static str> {
+        self.llm.unavailable(self.cfg.llm.fixup.backend)
+    }
+
+    /// Get the correction stage ready for a dictation that is about to arrive.
+    pub fn prepare_correction(&self) {
+        correct::prepare(&self.llm, &self.cfg.llm.correct);
+    }
+
+    /// Undo `prepare_correction` when the dictation did not need it.
+    pub fn release_correction(&self) {
+        self.llm.claude.release();
     }
 
     pub async fn preload(&self) -> Result<()> {
@@ -161,6 +177,9 @@ impl Engine {
         if let Some(t) = &trace {
             t.audio("audio.wav", audio);
         }
+        if depth == Depth::Full {
+            self.prepare_correction();
+        }
         let run = async {
             let audio = if self.cfg.recorder.trim_silence { trim_silence(audio) } else { audio.clone() };
             let terms = self.with_dict(|d| d.canonical_list());
@@ -170,6 +189,7 @@ impl Engine {
             self.process_text(&asr.text, ctx, kind, depth, audio.duration_secs() as f64, &asr.backend, timings).await
         };
         let r = Trace::scope(trace.clone(), run).await;
+        self.release_correction();
         finish_trace(trace.as_deref(), ctx, &r);
         r
     }
@@ -225,8 +245,8 @@ impl Engine {
             let skip = annotation.spans.is_empty()
                 && self.cfg.llm.correct.skip_if_no_candidates_and_words_below > 0
                 && words < self.cfg.llm.correct.skip_if_no_candidates_and_words_below;
-            if !self.llm.has_key() {
-                llm_error = Some("no OpenRouter API key configured; LLM stage skipped".into());
+            if let Some(why) = self.correct_unavailable() {
+                llm_error = Some(format!("LLM stage skipped: {why}"));
             } else if !skip {
                 let recent = self.recent_context(&bucket, None)?;
                 let t_llm = Instant::now();
@@ -350,8 +370,8 @@ impl Engine {
     }
 
     async fn fixup_text_inner(&self, comment_raw: &str, ctx: &WindowCtx, target: Option<i64>) -> Result<FixupResult> {
-        if !self.llm.has_key() {
-            return Err(anyhow!("fixup needs an OpenRouter API key (OPENROUTER_API_KEY or llm.api_key_file)"));
+        if let Some(why) = self.fixup_unavailable() {
+            return Err(anyhow!("fixup is not available: {why}"));
         }
         let prev = self
             .with_db(|db| match target {

@@ -40,13 +40,23 @@ Runtime tools (Arch / Debian package names in parentheses):
 Nothing is linked at build time: all of these are called as subprocesses, and ONNX Runtime is
 loaded at runtime. That means there are no `-dev` packages to install.
 
-### OpenRouter key
+### Claude access
 
-Claude is called through [OpenRouter](https://openrouter.ai)'s Anthropic-compatible Messages API.
-Set `OPENROUTER_API_KEY`, or put the key in a file and point `llm.api_key_file` at it. Models are
-OpenRouter slugs (`anthropic/claude-haiku-5.5`, `anthropic/claude-opus-5.5`). Without a key,
-dictation still works (ASR plus forced dictionary replacements), but there is no LLM correction
-and no fixup.
+Correction and fixup each choose how they reach Claude, with `backend` under `[llm.correct]` and
+`[llm.fixup]`:
+
+* `"subscription"` (default) uses your Claude plan through the local
+  [Claude Code](https://code.claude.com) CLI. Install `claude` and log in once. To use a long-lived
+  token instead of that login, save the output of `claude setup-token` in a file and point
+  `llm.claude_code.oauth_token_file` at it. The calls count towards the plan's usage limits. They
+  ignore your Claude Code settings, hooks, MCP servers and CLAUDE.md files, and API keys in the
+  environment.
+* `"api"` uses [OpenRouter](https://openrouter.ai)'s Anthropic-compatible Messages API, billed per
+  token. Set `OPENROUTER_API_KEY`, or put the key in a file and point `llm.api_key_file` at it.
+
+Models are written as OpenRouter slugs (`anthropic/claude-haiku-5.5`) for both. There is no automatic
+switch between backends. If the correction backend fails, dictation still works (ASR plus forced
+dictionary replacements). `cheapspr doctor` shows which backend each stage uses and whether it is ready.
 
 ## Use with niri
 
@@ -138,8 +148,8 @@ On by default (`[debug]` in the config). Every dictation and fixup gets a folder
 `~/.local/share/cheapspr/debug/<timestamp>-<kind>/` with:
 
 * `audio.wav`: the recorded input, before silence trimming
-* `NN-llm.json`: each OpenRouter request and response in call order, with status, latency and
-  the provider that served it (retries get their own file)
+* `NN-llm.json`: each LLM exchange in call order. For the API: request, response, status, latency and
+  provider (retries get their own file). For the subscription: the events of the `claude` session
 * `result.json` (or `error.json`): window context, ASR text, dictionary candidates, LLM output, timings
 * `delivery.json` (daemon only): target window, inserted text, and whether it was pasted or copied
 
@@ -168,6 +178,7 @@ See [config.example.toml](config.example.toml). Highlights:
   faster-whisper-server…). `asr.fallback = ["openai"]` makes it a fallback for local Parakeet.
 * `asr.parakeet.memory = "low"` for machines with little RAM.
 * `dictionary.threshold` (default 0.72) controls how eager the sound matcher is.
+* `llm.correct.backend` / `llm.fixup.backend`: `"subscription"` or `"api"`, see [Claude access](#claude-access).
 * `llm.correct.history_items` / `history_window_minutes`: how much same-window history Haiku sees.
 * `llm.fixup.auto_learn`, `web_search`, `effort`.
 * `output.method = "type"` types the text instead of pasting it; `"clipboard"` only copies it.
@@ -180,7 +191,8 @@ src/
   engine.rs      pipeline orchestration, history context, fixup toolbox
   asr/           parakeet.rs (ONNX Runtime, TDT greedy decoding), openai.rs (remote)
   dict.rs        dictionary + phonetic index + TOML view
-  llm/           openrouter.rs (Messages API client), correct.rs (Haiku), fixup.rs (Opus agent)
+  llm/           correct.rs (Haiku), fixup.rs (Opus agent), openrouter.rs (Messages API client),
+                 claude_code.rs (subscription via the claude CLI), mcp.rs (fixup tools for it)
   daemon.rs      RPC socket, record/process state machine, delivery
   desktop.rs     niri / wl-clipboard / wtype / ydotool / notify-send
   recorder.rs    pw-record / parecord / arecord capture

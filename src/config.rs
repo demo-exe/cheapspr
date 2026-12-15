@@ -172,6 +172,31 @@ impl Default for DictionaryConfig {
     }
 }
 
+/// Where an LLM stage runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// The local `claude` CLI, billed to the user's Claude subscription.
+    Subscription,
+    /// The OpenRouter API, billed per token.
+    Api,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeCodeConfig {
+    /// Claude Code executable (name on PATH or a path).
+    pub command: String,
+    /// File with a token from `claude setup-token`. Empty = the CLI's own login.
+    pub oauth_token_file: String,
+}
+
+impl Default for ClaudeCodeConfig {
+    fn default() -> Self {
+        Self { command: "claude".into(), oauth_token_file: String::new() }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
@@ -183,6 +208,7 @@ pub struct LlmConfig {
     pub base_url: String,
     /// OpenRouter providers tried first, in order (others remain as fallback). Empty = OpenRouter's choice.
     pub providers: Vec<String>,
+    pub claude_code: ClaudeCodeConfig,
     pub correct: CorrectConfig,
     pub fixup: FixupConfig,
 }
@@ -195,6 +221,7 @@ impl Default for LlmConfig {
             api_key_file: String::new(),
             base_url: "https://openrouter.ai/api".into(),
             providers: vec!["anthropic".into()],
+            claude_code: ClaudeCodeConfig::default(),
             correct: CorrectConfig::default(),
             fixup: FixupConfig::default(),
         }
@@ -205,6 +232,7 @@ impl Default for LlmConfig {
 #[serde(default)]
 pub struct CorrectConfig {
     pub enabled: bool,
+    pub backend: Backend,
     pub model: String,
     pub effort: String,
     pub timeout_secs: u64,
@@ -225,6 +253,7 @@ impl Default for CorrectConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            backend: Backend::Subscription,
             model: "anthropic/claude-haiku-5.5".into(),
             effort: "low".into(),
             timeout_secs: 10,
@@ -240,12 +269,13 @@ impl Default for CorrectConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FixupConfig {
+    pub backend: Backend,
     pub model: String,
     pub effort: String,
     pub max_turns: usize,
     pub web_search: bool,
     pub web_search_max_uses: u32,
-    /// OpenRouter models tried in order when the main one errors, is rate limited or refuses.
+    /// Models tried in order when the main one is unavailable (API: also when it refuses).
     pub fallback_models: Vec<String>,
     /// Let the fixup agent add/modify dictionary terms on its own (every change is logged and notified).
     pub auto_learn: bool,
@@ -256,6 +286,7 @@ pub struct FixupConfig {
 impl Default for FixupConfig {
     fn default() -> Self {
         Self {
+            backend: Backend::Subscription,
             model: "anthropic/claude-opus-5.5".into(),
             effort: "high".into(),
             max_turns: 12,
@@ -528,5 +559,13 @@ mod tests {
     fn empty_config_is_default() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.server.listen, "127.0.0.1:8765");
+        assert_eq!((cfg.llm.correct.backend, cfg.llm.fixup.backend), (Backend::Subscription, Backend::Subscription));
+    }
+
+    #[test]
+    fn backend_is_set_per_stage() {
+        let cfg: Config = toml::from_str("[llm.fixup]\nbackend = \"api\"").unwrap();
+        assert_eq!((cfg.llm.correct.backend, cfg.llm.fixup.backend), (Backend::Subscription, Backend::Api));
+        assert!(toml::from_str::<Config>("[llm.correct]\nbackend = \"other\"").is_err());
     }
 }

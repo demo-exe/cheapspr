@@ -6,12 +6,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use cheapspr::audio;
-use cheapspr::config::{self, Config};
+use cheapspr::config::{self, Backend, Config};
 use cheapspr::daemon::{self, Mode, Request};
 use cheapspr::db::Term;
 use cheapspr::desktop;
 use cheapspr::dict;
 use cheapspr::engine::{http_client, Depth, DictationResult, Engine, WindowCtx};
+use cheapspr::llm::claude_code::ClaudeCode;
 
 #[derive(Parser)]
 #[command(name = "cheapspr", version, about = "Context-aware dictation: ASR + phonetic dictionary + Claude correction")]
@@ -454,7 +455,7 @@ async fn run(cli: Cli) -> Result<()> {
             ConfigCmd::Path => println!("{}", cli.config.clone().unwrap_or_else(config::default_config_path).display()),
             ConfigCmd::Show => println!("{}", toml::to_string_pretty(&cfg)?),
         },
-        Cmd::Doctor => doctor(&cfg),
+        Cmd::Doctor => doctor(&cfg).await,
     }
     Ok(())
 }
@@ -650,7 +651,7 @@ fn history_cmd(cfg: Config, cmd: HistoryCmd) -> Result<()> {
     Ok(())
 }
 
-fn doctor(cfg: &Config) {
+async fn doctor(cfg: &Config) {
     let ok = |b: bool| if b { "✓" } else { "✗" };
     println!("config:      {}", config::default_config_path().display());
     println!("data:        {}", config::data_dir().display());
@@ -663,12 +664,22 @@ fn doctor(cfg: &Config) {
         ok(ort.as_ref().map(|p| p.exists()).unwrap_or(false)),
         ort.map(|p| p.display().to_string()).unwrap_or_else(|| "system search path".into())
     );
-    let key = cfg.llm_key();
-    println!(
-        "{} openrouter key: {}",
-        ok(key.is_some()),
-        if key.is_some() { "set" } else { "missing (LLM stages disabled)" }
-    );
+    let stages = [("correct", cfg.llm.correct.backend), ("fixup", cfg.llm.fixup.backend)];
+    let users = |b: Backend| stages.iter().filter(|s| s.1 == b).map(|s| s.0).collect::<Vec<_>>().join(", ");
+    let api = users(Backend::Api);
+    if !api.is_empty() {
+        let key = cfg.llm_key().is_some();
+        println!("{} openrouter key: {} (used by: {api})", ok(key), if key { "set" } else { "missing" });
+    }
+    let sub = users(Backend::Subscription);
+    if !sub.is_empty() {
+        let claude = ClaudeCode::new(&cfg.llm.claude_code, config::data_dir().join("claude-code"));
+        let (good, text) = match claude.login().await {
+            Ok(plan) => (true, plan),
+            Err(e) => (false, format!("{e:#}")),
+        };
+        println!("{} claude subscription: {text} (used by: {sub})", ok(good));
+    }
     let tools: &[(&str, &str)] = &[
         ("niri", "focused-window context"),
         ("wtype", "key injection (or ydotool)"),

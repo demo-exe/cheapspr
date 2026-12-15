@@ -30,7 +30,11 @@ max_spans = 20
 g2p = "auto"             # "auto" (espeak-ng if installed), "rules", "espeak"
 toml_path = ""           # editable view, default ~/.local/share/cheapspr/dictionary.toml
 
+# Each LLM stage ([llm.correct], [llm.fixup]) has its own backend:
+# "subscription" = your Claude subscription, through the local Claude Code CLI (`claude`)
+# "api"          = OpenRouter, billed per token
 [llm]
+# The keys directly under [llm] are for the "api" backend.
 # OpenRouter API key (https://openrouter.ai/settings/keys), used through its Anthropic-compatible Messages API.
 # Looked up in order: api_key, api_key_file, $api_key_env, $OPENROUTER_API_KEY
 api_key_env = "OPENROUTER_API_KEY"
@@ -40,9 +44,14 @@ base_url = "https://openrouter.ai/api"
 # uncorrected or empty transcripts for the correction prompt; [] lets OpenRouter pick.
 providers = ["anthropic"]
 
+[llm.claude_code]        # for the "subscription" backend
+command = "claude"       # name on PATH or a full path
+oauth_token_file = ""    # file with a token from `claude setup-token`; empty = the CLI's own login
+
 [llm.correct]            # stage 3: fast judgement call after every dictation
 enabled = true
-model = "anthropic/claude-haiku-5.5"   # OpenRouter model slug
+backend = "subscription" # "subscription" | "api"
+model = "anthropic/claude-haiku-5.5"   # OpenRouter slug; translated for the subscription backend
 effort = "low"
 timeout_secs = 10
 history_items = 5        # previous dictations from the same window given as context
@@ -52,12 +61,13 @@ remove_fillers = true
 extra_instructions = ""
 
 [llm.fixup]              # second hotkey: spoken comment on the last dictation
+backend = "subscription" # "subscription" | "api"
 model = "anthropic/claude-opus-5.5"
 effort = "high"
 max_turns = 12
 web_search = true
 web_search_max_uses = 5
-fallback_models = []     # e.g. ["anthropic/claude-sonnet-5.5"], tried on errors, rate limits and refusals
+fallback_models = []     # e.g. ["anthropic/claude-sonnet-5.5"], tried when the main model is unavailable
 auto_learn = true        # let the fixup agent add dictionary terms (logged + notified, revertible)
 timeout_secs = 180
 extra_instructions = ""
@@ -91,7 +101,7 @@ socket = ""              # default $XDG_RUNTIME_DIR/cheapspr.sock
 window_provider = "niri" # "niri" | "none"
 
 [debug]                  # development capture, on by default
-enabled = true           # per dictation/fixup: audio.wav, NN-llm.json (request + response), result.json
+enabled = true           # per dictation/fixup: audio.wav, NN-llm.json (LLM exchange), result.json
 dir = ""                 # default ~/.local/share/cheapspr/debug; also holds cheapspr.log
 keep_days = 14           # older trace folders are deleted at startup (0 = keep forever)
 log_filter = "info,cheapspr=debug"

@@ -122,7 +122,7 @@ async fn models() -> Json<serde_json::Value> {
 async fn health(State(st): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "ok": true,
-        "llm": st.engine.has_llm(),
+        "llm": st.engine.correct_unavailable().is_none(),
         "dictionary_terms": st.engine.with_dict(|d| d.len()),
     }))
 }

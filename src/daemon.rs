@@ -142,8 +142,10 @@ impl Daemon {
             State::Processing { mode: m } => bail!("busy processing the previous {m}"),
             State::Idle => {}
         }
-        if mode == Mode::Fixup && !self.engine.has_llm() {
-            bail!("fixup needs an OpenRouter API key");
+        if mode == Mode::Fixup {
+            if let Some(why) = self.engine.fixup_unavailable() {
+                bail!("fixup is not available: {why}");
+            }
         }
         let ctx = desktop::focused_window(self.cfg()).await;
         let rec = Recording::start(&self.cfg().recorder).await?;
@@ -151,6 +153,9 @@ impl Daemon {
         let cues = sound::Session::start(self.cfg());
         *st = State::Recording { id, mode, rec, ctx, cues };
         drop(st);
+        if mode == Mode::Dictate {
+            self.engine.prepare_correction();
+        }
         self.set_status(Status::Recording { mode });
         if self.cfg().daemon.notify_recording {
             self.notify(if mode == Mode::Fixup { "Recording fixup…" } else { "Recording…" }, "Press the key again to stop");
@@ -192,6 +197,7 @@ impl Daemon {
                 Mode::Dictate => me.process_dictation(rec, ctx).await,
                 Mode::Fixup => me.process_fixup(rec, ctx).await,
             };
+            me.engine.release_correction();
             *me.state.lock().await = State::Idle;
             match r {
                 Ok(()) => me.set_status(Status::Idle),
@@ -219,6 +225,7 @@ impl Daemon {
             State::Recording { rec, cues, .. } => {
                 drop(st);
                 rec.cancel().await;
+                self.engine.release_correction();
                 if let Some(c) = cues {
                     c.finish(self.cfg(), Cue::Cancel);
                 }
@@ -240,8 +247,8 @@ impl Daemon {
         }
         let res = self.engine.dictate_audio(&audio, &ctx, "dictate", Depth::Full).await?;
         if let Some(e) = &res.llm_error {
-            let no_key = !self.engine.has_llm();
-            if !no_key || !self.warned_no_llm.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let unavailable = self.engine.correct_unavailable().is_some();
+            if !unavailable || !self.warned_no_llm.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 self.notify("cheapspr: correction skipped", e);
             }
         }
@@ -417,8 +424,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         warned_no_llm: Default::default(),
     });
 
-    if !engine.has_llm() {
-        tracing::warn!("no OpenRouter API key: dictation works but without LLM correction; fixup is disabled");
+    if let Some(why) = engine.correct_unavailable().filter(|_| engine.cfg.llm.correct.enabled) {
+        tracing::warn!("dictation works but without LLM correction: {why}");
+    }
+    if let Some(why) = engine.fixup_unavailable() {
+        tracing::warn!("fixup is disabled: {why}");
     }
 
     // Preload the ASR model in the background.
@@ -534,6 +544,7 @@ mod tests {
     async fn safety_timer_only_stops_its_own_recording() {
         let mut cfg = Config::default();
         cfg.sounds.enabled = false;
+        cfg.llm.correct.enabled = false;
         cfg.daemon.notifications = false;
         cfg.daemon.window_provider = "none".into();
         cfg.recorder.command = vec!["sleep".into(), "60".into()];

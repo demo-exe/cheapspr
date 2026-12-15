@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::esc;
-use super::openrouter::{json_schema_format, response_json, OpenRouter};
-use crate::config::CorrectConfig;
+use super::claude_code::cli_model;
+use super::openrouter::{json_schema_format, response_json};
+use super::Llm;
+use crate::config::{Backend, CorrectConfig};
 use crate::dict::Annotation;
 
 const SYSTEM_PROMPT: &str = r#"You are the correction stage of a personal dictation system. The user dictates into whatever application is focused, in Polish, English, or a mix of both (typically Polish sentences containing English technical terms, product and project names, and names of colleagues). A speech recognizer (ASR) produced the transcript you receive. It often mishears names, project names, acronyms and jargon: it writes them as similar-sounding ordinary words, splits or merges them, or spells them the way the other language would.
@@ -143,7 +145,38 @@ pub fn build_user_message(input: &CorrectInput) -> String {
     m
 }
 
-pub async fn correct(client: &OpenRouter, cfg: &CorrectConfig, input: &CorrectInput<'_>) -> Result<Correction> {
+fn claude_args(cfg: &CorrectConfig) -> Result<Vec<String>> {
+    Ok([
+        "--model",
+        &cli_model(&cfg.model)?,
+        "--effort",
+        &cfg.effort,
+        "--tools",
+        "",
+        "--system-prompt",
+        &system_prompt(cfg),
+        "--json-schema",
+        &schema().to_string(),
+    ]
+    .map(str::to_string)
+    .to_vec())
+}
+
+/// Start the `claude` process ahead of the request, which saves about a second per dictation.
+pub fn prepare(llm: &Llm, cfg: &CorrectConfig) {
+    if cfg.enabled && cfg.backend == Backend::Subscription {
+        if let Ok(args) = claude_args(cfg) {
+            llm.claude.prepare(args);
+        }
+    }
+}
+
+pub async fn correct(llm: &Llm, cfg: &CorrectConfig, input: &CorrectInput<'_>) -> Result<Correction> {
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(2));
+    if cfg.backend == Backend::Subscription {
+        let v = llm.claude.ask(&claude_args(cfg)?, &build_user_message(input), timeout).await?;
+        return Ok(serde_json::from_value(v)?);
+    }
     let body = json!({
         "model": cfg.model,
         "max_tokens": 4096,
@@ -155,7 +188,7 @@ pub async fn correct(client: &OpenRouter, cfg: &CorrectConfig, input: &CorrectIn
         "system": system_prompt(cfg),
         "messages": [{"role": "user", "content": build_user_message(input)}],
     });
-    let resp = client.messages(&body, Duration::from_secs(cfg.timeout_secs.max(2))).await?;
+    let resp = llm.api.messages(&body, timeout).await?;
     let v = response_json(&resp)?;
     let c: Correction = serde_json::from_value(v)?;
     Ok(c)
