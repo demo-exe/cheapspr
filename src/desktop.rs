@@ -123,6 +123,7 @@ fn evdev_code(name: &str) -> Option<u32> {
         "shift" => 42,
         "alt" => 56,
         "super" | "logo" | "meta" => 125,
+        "enter" => 28,
         "left" => 105,
         "right" => 106,
         "insert" => 110,
@@ -146,6 +147,7 @@ fn wtype_mod(m: &str) -> &str {
 
 fn wtype_key(k: &str) -> String {
     match k {
+        "enter" => "Return".into(),
         "left" => "Left".into(),
         "right" => "Right".into(),
         "insert" => "Insert".into(),
@@ -267,6 +269,13 @@ pub async fn deliver(cfg: &Config, ctx: &WindowCtx, text: &str, select_back: usi
         });
     }
     Ok(Delivery::Inserted)
+}
+
+/// Press Enter in the focused window. `hotkey` as in `deliver`.
+pub async fn press_enter(cfg: &Config, hotkey: Instant) -> Result<()> {
+    let inj = pick_injector(&cfg.output)?;
+    tokio::time::sleep_until((hotkey + Duration::from_millis(cfg.output.pre_inject_delay_ms)).into()).await;
+    press_chord(inj, "enter", 1).await
 }
 
 // ------------------------------------------------------------ notifications

@@ -83,6 +83,8 @@ enum Cmd {
     /// Run only the OpenAI-compatible HTTP API
     Serve,
     /// Toggle recording in the running daemon (bind this to keys in niri)
+    ///
+    /// Right after text was inserted, `toggle dictate` can press Enter instead, see `[confirm]` in the config.
     Toggle {
         #[arg(value_enum, default_value = "dictate")]
         mode: ModeArg,

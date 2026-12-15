@@ -23,26 +23,53 @@ pub struct Config {
     pub daemon: DaemonConfig,
     pub debug: DebugConfig,
     pub sounds: SoundsConfig,
+    pub confirm: ConfirmConfig,
+}
+
+/// Right after text was inserted, the dictate hotkey presses Enter instead of starting a recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmConfig {
+    pub enabled: bool,
+    /// How long that lasts: `base_ms` plus `per_word_ms` for every inserted word, at most `max_ms`.
+    pub base_ms: u64,
+    pub per_word_ms: u64,
+    pub max_ms: u64,
+}
+
+impl Default for ConfirmConfig {
+    fn default() -> Self {
+        Self { enabled: false, base_ms: 2000, per_word_ms: 150, max_ms: 8000 }
+    }
+}
+
+impl ConfirmConfig {
+    pub fn window(&self, text: &str) -> std::time::Duration {
+        let words = text.split_whitespace().count() as u64;
+        std::time::Duration::from_millis((self.base_ms + self.per_word_ms * words).min(self.max_ms))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SoundsConfig {
-    /// Beep when recording starts, stops or is cancelled.
+    /// Beep when recording starts, stops or is cancelled, and for `[confirm]`.
     pub enabled: bool,
     /// Volume of the built-in cues (0-1).
     pub volume: f32,
-    /// Time the audio output gets to wake up before the start cue. Recording is already running.
+    /// Time the audio output gets to wake up before the first cue. Recording is already running.
     pub wake_ms: u64,
     /// Custom WAV files instead of the built-in cues (empty = built-in).
     pub start: String,
     pub stop: String,
     pub cancel: String,
+    pub enter: String,
+    pub expire: String,
 }
 
 impl Default for SoundsConfig {
     fn default() -> Self {
-        Self { enabled: true, volume: 0.25, wake_ms: 400, start: String::new(), stop: String::new(), cancel: String::new() }
+        Self { enabled: true, volume: 0.25, wake_ms: 400, start: String::new(), stop: String::new(), cancel: String::new(), enter: String::new(), expire: String::new() }
     }
 }
 
@@ -315,7 +342,7 @@ pub struct OutputConfig {
     pub restore_delay_ms: u64,
     /// Append a space after the inserted text so consecutive dictations don't run together.
     pub append_space: bool,
-    /// Minimum time between the stop hotkey and injected keys (lets its modifier keys be released).
+    /// Minimum time between a hotkey press and injected keys (lets its modifier keys be released).
     pub pre_inject_delay_ms: u64,
 }
 
@@ -560,6 +587,13 @@ mod tests {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.server.listen, "127.0.0.1:8765");
         assert_eq!((cfg.llm.correct.backend, cfg.llm.fixup.backend), (Backend::Subscription, Backend::Subscription));
+    }
+
+    #[test]
+    fn confirm_window_grows_with_the_text() {
+        let c = ConfirmConfig::default();
+        assert_eq!(c.window("two words ").as_millis(), 2300);
+        assert_eq!(c.window(&"word ".repeat(100)).as_millis(), 8000);
     }
 
     #[test]

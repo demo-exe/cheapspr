@@ -36,6 +36,7 @@ impl ksni::Tray for CheapsprTray {
             Status::Idle => "audio-input-microphone",
             Status::Recording { .. } => "media-record",
             Status::Processing { .. } => "emblem-synchronizing",
+            Status::Confirm => "mail-send",
             Status::Error { .. } => "dialog-error",
         }
         .into()
@@ -57,6 +58,7 @@ impl ksni::Tray for CheapsprTray {
             Status::Idle => "Idle".to_string(),
             Status::Recording { mode } => format!("Recording ({mode})…"),
             Status::Processing { mode } => format!("Processing ({mode})…"),
+            Status::Confirm => "Press the dictate key again for Enter".to_string(),
             Status::Error { message } => format!("Error: {message}"),
         };
         ksni::ToolTip { title: "cheapspr".into(), description, icon_name: self.icon_name(), icon_pixmap: vec![] }
@@ -73,6 +75,7 @@ impl ksni::Tray for CheapsprTray {
             Status::Idle => "Idle".to_string(),
             Status::Recording { mode } => format!("● Recording ({mode})"),
             Status::Processing { mode } => format!("Processing ({mode})…"),
+            Status::Confirm => "Dictate key presses Enter".to_string(),
             Status::Error { message } => format!("Error: {}", message.chars().take(60).collect::<String>()),
         };
         vec![

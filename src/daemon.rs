@@ -2,6 +2,7 @@
 //! text delivery, tray status, dictionary-file watcher and the optional HTTP API.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ pub enum Status {
     Idle,
     Recording { mode: Mode },
     Processing { mode: Mode },
+    /// Text was just inserted; the dictate hotkey presses Enter.
+    Confirm,
     Error { message: String },
 }
 
@@ -78,11 +81,21 @@ struct LastOutput {
     inserted: String,
 }
 
+/// Text that the dictate hotkey can confirm with Enter.
+struct Confirm {
+    window_id: i64,
+    until: Instant,
+    cues: Option<sound::Session>,
+}
+
 pub struct Daemon {
     engine: Arc<Engine>,
     state: Mutex<State>,
     next_recording_id: std::sync::atomic::AtomicU64,
     last: Mutex<Option<LastOutput>>,
+    confirm: std::sync::Mutex<Option<Confirm>>,
+    /// The latest inserted text was followed by our Enter, so it cannot be replaced in place.
+    entered: std::sync::atomic::AtomicBool,
     status: watch::Sender<Status>,
     quit: mpsc::UnboundedSender<()>,
     warned_no_llm: std::sync::atomic::AtomicBool,
@@ -126,7 +139,79 @@ impl Daemon {
         }
     }
 
+    fn take_confirm(&self) -> Option<Confirm> {
+        self.confirm.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Let the dictate hotkey press Enter for a while, after `text` was inserted into `window_id`.
+    fn offer_enter(self: &Arc<Self>, window_id: Option<i64>, text: &str) {
+        self.entered.store(false, Ordering::SeqCst);
+        // Without a window id there is no telling whether the text is still in focus.
+        let (true, Some(window_id)) = (self.cfg().confirm.enabled, window_id) else { return };
+        let until = Instant::now() + self.cfg().confirm.window(text);
+        let cues = sound::Session::start_silent(self.cfg());
+        *self.confirm.lock().unwrap_or_else(|e| e.into_inner()) = Some(Confirm { window_id, until, cues });
+        self.set_status(Status::Confirm);
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until.into()).await;
+            {
+                let mut c = me.confirm.lock().unwrap_or_else(|e| e.into_inner());
+                if c.as_ref().is_none_or(|c| c.until != until) {
+                    return;
+                }
+                if let Some(s) = c.take().and_then(|c| c.cues) {
+                    s.finish(me.cfg(), Cue::Expire);
+                }
+            }
+            me.end_confirm_status().await;
+        });
+    }
+
+    async fn end_confirm_status(&self) {
+        let status = match &*self.state.lock().await {
+            State::Processing { mode } => Status::Processing { mode: *mode },
+            _ => Status::Idle,
+        };
+        self.status.send_if_modified(|s| {
+            let showing = *s == Status::Confirm;
+            if showing {
+                *s = status;
+            }
+            showing
+        });
+    }
+
+    /// Press Enter if text was just inserted and its window still has the focus.
+    async fn confirm_with_enter(&self) -> Result<bool> {
+        let pressed = Instant::now();
+        let Some(c) = self.take_confirm() else { return Ok(false) };
+        self.end_confirm_status().await;
+        if pressed > c.until || desktop::focused_window(self.cfg()).await.window_id != Some(c.window_id) {
+            return Ok(false);
+        }
+        self.entered.store(true, Ordering::SeqCst);
+        if let Some(l) = self.last.lock().await.as_mut() {
+            l.window_id = None;
+        }
+        desktop::press_enter(self.cfg(), pressed).await.context("pressing Enter")?;
+        if let Some(s) = c.cues {
+            s.finish(self.cfg(), Cue::Enter);
+        }
+        tracing::info!("confirmed with Enter");
+        Ok(true)
+    }
+
+    async fn set_last(&self, dictation_id: i64, window_id: Option<i64>, inserted: String) {
+        let mut last = self.last.lock().await;
+        let window_id = window_id.filter(|_| !self.entered.load(Ordering::SeqCst));
+        *last = Some(LastOutput { dictation_id, window_id, inserted });
+    }
+
     async fn toggle(self: &Arc<Self>, mode: Mode) -> Result<String> {
+        if mode == Mode::Dictate && self.confirm_with_enter().await? {
+            return Ok("enter".into());
+        }
         let recording = matches!(*self.state.lock().await, State::Recording { .. });
         if recording {
             self.stop().await
@@ -153,6 +238,7 @@ impl Daemon {
         let cues = sound::Session::start(self.cfg());
         *st = State::Recording { id, mode, rec, ctx, cues };
         drop(st);
+        self.take_confirm();
         if mode == Mode::Dictate {
             self.engine.prepare_correction();
         }
@@ -208,7 +294,15 @@ impl Daemon {
             me.engine.release_correction();
             *me.state.lock().await = State::Idle;
             match r {
-                Ok(()) => me.set_status(Status::Idle),
+                Ok(()) => {
+                    me.status.send_if_modified(|s| {
+                        let done = matches!(s, Status::Processing { .. });
+                        if done {
+                            *s = Status::Idle;
+                        }
+                        done
+                    });
+                }
                 Err(e) => {
                     tracing::error!("{mode} failed: {e:#}");
                     me.notify(&format!("cheapspr: {mode} failed"), &format!("{e:#}"));
@@ -227,6 +321,10 @@ impl Daemon {
     }
 
     async fn cancel(self: &Arc<Self>) -> Result<String> {
+        if self.take_confirm().is_some() {
+            self.end_confirm_status().await;
+            return Ok("the dictate key starts a recording again".into());
+        }
         let mut st = self.state.lock().await;
         let prev = std::mem::replace(&mut *st, State::Idle);
         match prev {
@@ -248,7 +346,7 @@ impl Daemon {
     }
 
     /// Insert a dictation into the focused window. Returns the window, the inserted text and the outcome.
-    async fn deliver_dictation(&self, ctx: &WindowCtx, text: &str, stopped: Instant) -> (WindowCtx, String, Result<Delivery>) {
+    async fn deliver_dictation(self: &Arc<Self>, ctx: &WindowCtx, text: &str, stopped: Instant) -> (WindowCtx, String, Result<Delivery>) {
         let mut text = text.to_string();
         if self.cfg().output.append_space && !text.ends_with(['\n', ' ']) {
             text.push(' ');
@@ -256,10 +354,13 @@ impl Daemon {
         let now = desktop::focused_window(self.cfg()).await;
         let target = if now.window_id.is_some() || !now.app_id.is_empty() { now } else { ctx.clone() };
         let outcome = desktop::deliver(self.cfg(), &target, &text, 0, stopped).await;
+        if matches!(outcome, Ok(Delivery::Inserted)) {
+            self.offer_enter(target.window_id, &text);
+        }
         (target, text, outcome)
     }
 
-    async fn process_dictation(&self, rec: Recording, ctx: WindowCtx, stopped: Instant) -> Result<()> {
+    async fn process_dictation(self: &Arc<Self>, rec: Recording, ctx: WindowCtx, stopped: Instant) -> Result<()> {
         let audio = rec.stop().await?;
         if audio.duration_secs() < 0.3 || audio.rms() < 0.0005 {
             self.notify("cheapspr", "Nothing recorded (check the microphone)");
@@ -309,11 +410,11 @@ impl Daemon {
             }
         }
         self.engine.record_inserted(res.id, &text);
-        *self.last.lock().await = Some(LastOutput { dictation_id: res.id, window_id: target.window_id, inserted: text });
+        self.set_last(res.id, target.window_id, text).await;
         Ok(())
     }
 
-    async fn process_fixup(&self, rec: Recording, ctx: WindowCtx, stopped: Instant) -> Result<()> {
+    async fn process_fixup(self: &Arc<Self>, rec: Recording, ctx: WindowCtx, stopped: Instant) -> Result<()> {
         let audio = rec.stop().await?;
         if audio.duration_secs() < 0.3 || audio.rms() < 0.0005 {
             self.notify("cheapspr", "Nothing recorded for the fixup");
@@ -340,13 +441,14 @@ impl Daemon {
         if same_window && self.cfg().output.method != "clipboard" {
             let back = last.as_ref().map(|l| char_len(&l.inserted)).unwrap_or(0);
             desktop::deliver(self.cfg(), &now, &text, back, stopped).await?;
+            self.offer_enter(now.window_id, &text);
             self.notify("Fixed", &explanation);
         } else {
             desktop::clipboard_set(&text).await?;
-            self.notify("Fixed text copied to clipboard", &format!("Focus changed, so nothing was replaced. {explanation}"));
+            self.notify("Fixed text copied to clipboard", &format!("The focus changed or the text was already sent, so nothing was replaced. {explanation}"));
         }
         self.engine.record_inserted(res.id, &text);
-        *self.last.lock().await = Some(LastOutput { dictation_id: res.id, window_id: now.window_id, inserted: text });
+        self.set_last(res.id, now.window_id, text).await;
         Ok(())
     }
 }
@@ -447,6 +549,8 @@ pub async fn run(cfg: Config) -> Result<()> {
         state: Mutex::new(State::Idle),
         next_recording_id: Default::default(),
         last: Mutex::new(None),
+        confirm: Default::default(),
+        entered: Default::default(),
         status: status_tx,
         quit: quit_tx,
         warned_no_llm: Default::default(),
@@ -584,6 +688,8 @@ mod tests {
             state: Mutex::new(State::Idle),
             next_recording_id: Default::default(),
             last: Mutex::new(None),
+            confirm: Default::default(),
+            entered: Default::default(),
             status,
             quit,
             warned_no_llm: Default::default(),

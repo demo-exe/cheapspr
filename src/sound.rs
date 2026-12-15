@@ -1,4 +1,4 @@
-//! Short audio cues when recording starts, stops or is cancelled.
+//! Short audio cues for recording (start, stop, cancel) and for confirming with Enter.
 //!
 //! Built-in cues are synthesized and written to `$XDG_RUNTIME_DIR` on first use, then played
 //! with pw-play / paplay / aplay. Custom WAV files can be set in `[sounds]`.
@@ -20,6 +20,9 @@ pub enum Cue {
     Start,
     Stop,
     Cancel,
+    Enter,
+    /// The time to confirm with Enter is over.
+    Expire,
 }
 
 impl Cue {
@@ -28,6 +31,8 @@ impl Cue {
             Cue::Start => "start",
             Cue::Stop => "stop",
             Cue::Cancel => "cancel",
+            Cue::Enter => "enter",
+            Cue::Expire => "expire",
         }
     }
 
@@ -37,13 +42,15 @@ impl Cue {
             Cue::Start => &[(660.0, 70.0), (990.0, 90.0)],
             Cue::Stop => &[(990.0, 70.0), (660.0, 90.0)],
             Cue::Cancel => &[(440.0, 80.0), (440.0, 80.0)],
+            Cue::Enter => &[(1320.0, 90.0)],
+            Cue::Expire => &[(520.0, 70.0)],
         }
     }
 }
 
-/// Cues of one recording. An idle sink is suspended after a few seconds, and the device
+/// Cues of one recording, or of the time to confirm with Enter. An idle sink is suspended after a few seconds, and the device
 /// (Bluetooth headsets above all) swallows the first few hundred ms after waking up, which is
-/// longer than a cue. A silent stream keeps it awake from the start cue to the end cue.
+/// longer than a cue. A silent stream keeps it awake from the start of the session to its closing cue.
 pub struct Session {
     end: oneshot::Sender<PathBuf>,
 }
@@ -52,11 +59,20 @@ impl Session {
     /// Wake the output and play the start cue, in the background. Failures are only logged.
     /// Dropping the session without `finish` releases the output silently.
     pub fn start(cfg: &Config) -> Option<Session> {
+        Self::open(cfg, Some(Cue::Start))
+    }
+
+    /// Wake the output without a start cue, so that a closing cue after `wake_ms` plays without delay.
+    pub fn start_silent(cfg: &Config) -> Option<Session> {
+        Self::open(cfg, None)
+    }
+
+    fn open(cfg: &Config, first: Option<Cue>) -> Option<Session> {
         if !cfg.sounds.enabled {
             return None;
         }
         let player = player()?;
-        let start = cue_path(cfg, Cue::Start);
+        let start = first.and_then(|c| cue_path(cfg, c));
         let wake = Duration::from_millis(cfg.sounds.wake_ms);
         let (end, end_rx) = oneshot::channel::<PathBuf>();
         tokio::spawn(async move {
@@ -96,6 +112,8 @@ fn cue_path(cfg: &Config, cue: Cue) -> Option<PathBuf> {
         Cue::Start => &s.start,
         Cue::Stop => &s.stop,
         Cue::Cancel => &s.cancel,
+        Cue::Enter => &s.enter,
+        Cue::Expire => &s.expire,
     };
     if custom.is_empty() { builtin(cue, s.volume) } else { Some(expand_tilde(custom)) }
 }

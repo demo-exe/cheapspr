@@ -79,10 +79,17 @@ the stop, and a double low beep a cancel (`[sounds]` in the config). Then:
 * **fixup**: speak a comment about the last dictation ("the second word is Kubernetes",
   "nie Thomas tylko Tomasz, administrator VPN", "remove the last sentence"). Opus researches the terms
   (your history, your dictionary, web search), fixes the text, and replaces the previous paste by
-  selecting it with Shift+Left. If you switched windows in the meantime, the fixed text goes to the
-  clipboard instead. New terms it learns go into the dictionary, with a notification.
+  selecting it with Shift+Left. If you switched windows or sent the text with Enter in the meantime,
+  the fixed text goes to the clipboard instead. New terms it learns go into the dictionary, with a
+  notification.
 
-The tray icon shows idle / recording / processing / error. Its menu has Dictate, Fixup, Cancel,
+With `[confirm] enabled = true`, the dictate key can also send what you dictated: for a few seconds
+after inserting text (longer for longer texts) the next press types Enter instead of recording. It only does
+so while the same window is focused, which requires niri. The tray icon changes while this is possible, a single high
+beep marks the Enter, and a single low beep means the time is over and the key records again.
+`cheapspr cancel` ends it early, without a beep.
+
+The tray icon shows idle / recording / processing / confirm with Enter / error. Its menu has Dictate, Fixup, Cancel,
 Edit dictionary, Open config and Quit. It needs a StatusNotifierItem host (waybar's `tray` module,
 for example).
 

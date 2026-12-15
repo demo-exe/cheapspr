@@ -81,7 +81,7 @@ terminal_paste_keys = "ctrl+shift+v"
 restore_clipboard = true
 restore_delay_ms = 400
 append_space = true
-pre_inject_delay_ms = 120   # minimum time between the stop hotkey and the paste
+pre_inject_delay_ms = 120   # minimum time between a hotkey press and injected keys
 
 [recorder]
 command = ["auto"]       # or e.g. ["pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
@@ -106,10 +106,18 @@ dir = ""                 # default ~/.local/share/cheapspr/debug; also holds che
 keep_days = 14           # older trace folders are deleted at startup (0 = keep forever)
 log_filter = "info,cheapspr=debug"
 
+[confirm]                # right after inserting text, the dictate key presses Enter (niri only)
+enabled = false
+base_ms = 2000           # it does so for base_ms + per_word_ms per inserted word, at most max_ms,
+per_word_ms = 150        # or until `cheapspr cancel`
+max_ms = 8000
+
 [sounds]                 # short beeps when recording starts / stops / is cancelled
 enabled = true
 volume = 0.25            # built-in cues, 0-1
-wake_ms = 400            # wait for a sleeping output (Bluetooth) before the start beep; raise it if beeps are cut off
+wake_ms = 400            # wait for a sleeping output (Bluetooth) before the first beep; raise it if beeps are cut off
 start = ""               # custom WAV files (empty = built-in)
 stop = ""
 cancel = ""
+enter = ""               # the dictate key pressed Enter
+expire = ""              # the dictate key records again

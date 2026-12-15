@@ -158,6 +158,7 @@ How the requirements were implemented, and where the implementation deviates fro
 - **Latency:** the speech model is loaded when the recording starts, in case it was unloaded while idle. On the subscription backend, the daemon inserts the text as soon as Haiku has finished writing it; the list of substitutions arrives afterwards and goes into the history (`llm_text_ms` and `llm_ms` in the timings). Speech recognition runs after the recording ends: transcribing in segments split at pauses changed 3 to 7% of the words on real dictations.
 - **History context** excludes dictations that a later fixup superseded.
 - **Credentials:** the OpenRouter key is sent as `Authorization: Bearer`. It is read from `llm.api_key`, `llm.api_key_file` or the environment; the system keyring (R3.14) is not implemented.
+- **Confirming with Enter** (`[confirm]`, off by default): for a few seconds after an insertion, depending on the word count, the dictate hotkey presses Enter instead of recording, if the niri window that got the text is still focused. `cancel` ends this early. A fixup after such an Enter goes to the clipboard, because the text was already sent.
 - **Tray menu** has no ASR backend picker or history entry (R2.2). Both are available through the config file and the CLI.
 
 ### Verified without audio or a desktop
