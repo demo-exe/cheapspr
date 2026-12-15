@@ -1,0 +1,104 @@
+# cheapspr configuration — copy to ~/.config/cheapspr/config.toml
+# (`cheapspr config init` does that for you). Every key is optional.
+
+[asr]
+# "parakeet" = local NVIDIA Parakeet TDT 0.6b v3 (CPU, Polish + English + 23 more languages)
+# "openai"   = any OpenAI-compatible /v1/audio/transcriptions endpoint (OpenAI, Groq, faster-whisper-server, ...)
+backend = "parakeet"
+fallback = []            # e.g. ["openai"]
+language = "auto"        # "auto" | "pl" | "en"  (Parakeet detects language itself)
+
+[asr.parakeet]
+model_dir = ""           # default: ~/.local/share/cheapspr/models/parakeet-tdt-0.6b-v3-int8
+onnxruntime = ""         # default: $ORT_DYLIB_PATH, then ~/.local/share/cheapspr/lib/onnxruntime-*/lib/libonnxruntime.so
+threads = 0              # 0 = auto
+unload_after_minutes = 30
+memory = "auto"         # "auto" | "normal" | "low" (less RAM, slightly slower)
+
+[asr.openai]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+model = "whisper-1"      # e.g. "whisper-large-v3" on Groq
+prompt = "{terms}"       # {terms} = dictionary terms, nudges Whisper towards correct spellings
+timeout_secs = 60
+
+[dictionary]
+threshold = 0.72         # phonetic similarity needed to report a candidate (0..1)
+max_window = 4           # longest run of ASR words compared against one term
+max_candidates_per_span = 3
+max_spans = 20
+g2p = "auto"             # "auto" (espeak-ng if installed), "rules", "espeak"
+toml_path = ""           # editable view, default ~/.local/share/cheapspr/dictionary.toml
+
+[llm]
+# OpenRouter API key (https://openrouter.ai/settings/keys), used through its Anthropic-compatible Messages API.
+# Looked up in order: api_key, api_key_file, $api_key_env, $OPENROUTER_API_KEY
+api_key_env = "OPENROUTER_API_KEY"
+api_key_file = ""        # e.g. "~/.config/cheapspr/openrouter.key"
+base_url = "https://openrouter.ai/api"
+# Providers tried first (others stay as fallback). Some third-party hosts of Claude return
+# uncorrected or empty transcripts for the correction prompt; [] lets OpenRouter pick.
+providers = ["anthropic"]
+
+[llm.correct]            # stage 3: fast judgement call after every dictation
+enabled = true
+model = "anthropic/claude-haiku-5.5"   # OpenRouter model slug
+effort = "low"
+timeout_secs = 10
+history_items = 5        # previous dictations from the same window given as context
+history_window_minutes = 30
+skip_if_no_candidates_and_words_below = 0   # 0 = always ask the LLM
+remove_fillers = true
+extra_instructions = ""
+
+[llm.fixup]              # second hotkey: spoken comment on the last dictation
+model = "anthropic/claude-opus-5.5"
+effort = "high"
+max_turns = 12
+web_search = true
+web_search_max_uses = 5
+fallback_models = []     # e.g. ["anthropic/claude-sonnet-5.5"], tried on errors, rate limits and refusals
+auto_learn = true        # let the fixup agent add dictionary terms (logged + notified, revertible)
+timeout_secs = 180
+extra_instructions = ""
+
+[output]
+method = "paste"         # "paste" | "type" | "clipboard"
+injector = "auto"        # "auto" (wtype, then ydotool) | "wtype" | "ydotool"
+paste_keys = "ctrl+v"
+terminal_paste_keys = "ctrl+shift+v"
+# terminal_app_ids = ["foot", "kitty", "alacritty", ...]
+restore_clipboard = true
+restore_delay_ms = 400
+append_space = true
+pre_inject_delay_ms = 120
+
+[recorder]
+command = ["auto"]       # or e.g. ["pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
+max_seconds = 600
+trim_silence = true
+
+[server]                 # OpenAI-compatible API (point Orca's custom endpoint at http://127.0.0.1:8765/v1)
+enabled = true
+listen = "127.0.0.1:8765"
+api_key = ""             # if set, clients must send "Authorization: Bearer <api_key>"
+
+[daemon]
+tray = true
+notifications = true
+notify_recording = false
+socket = ""              # default $XDG_RUNTIME_DIR/cheapspr.sock
+window_provider = "niri" # "niri" | "none"
+
+[debug]                  # development capture, on by default
+enabled = true           # per dictation/fixup: audio.wav, NN-llm.json (request + response), result.json
+dir = ""                 # default ~/.local/share/cheapspr/debug; also holds cheapspr.log
+keep_days = 14           # older trace folders are deleted at startup (0 = keep forever)
+log_filter = "info,cheapspr=debug"
+
+[sounds]                 # short beeps when recording starts / stops / is cancelled
+enabled = true
+volume = 0.25            # built-in cues, 0-1
+start = ""               # custom WAV files (empty = built-in)
+stop = ""
+cancel = ""

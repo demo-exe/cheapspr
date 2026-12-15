@@ -1,0 +1,522 @@
+//! Background daemon: hotkey RPC socket (driven by niri key bindings), recording state machine,
+//! text delivery, tray status, dictionary-file watcher and the optional HTTP API.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, watch, Mutex};
+
+use crate::config::Config;
+use crate::desktop::{self, Delivery};
+use crate::engine::{Depth, Engine, WindowCtx};
+use crate::recorder::Recording;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Dictate,
+    Fixup,
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Mode::Dictate => "dictate",
+            Mode::Fixup => "fixup",
+        })
+    }
+}
+
+/// What the tray shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Status {
+    Idle,
+    Recording { mode: Mode },
+    Processing { mode: Mode },
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "lowercase")]
+pub enum Request {
+    Toggle { mode: Mode },
+    Start { mode: Mode },
+    Stop,
+    Cancel,
+    Status,
+    Reload,
+    Quit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub state: serde_json::Value,
+}
+
+// Only one State exists, so the size of the Recording variant does not matter.
+#[allow(clippy::large_enum_variant)]
+enum State {
+    Idle,
+    Recording { mode: Mode, rec: Recording, ctx: WindowCtx },
+    Processing { mode: Mode },
+}
+
+#[derive(Debug, Clone)]
+struct LastOutput {
+    dictation_id: i64,
+    window_id: Option<i64>,
+    inserted: String,
+}
+
+pub struct Daemon {
+    engine: Arc<Engine>,
+    state: Mutex<State>,
+    last: Mutex<Option<LastOutput>>,
+    status: watch::Sender<Status>,
+    quit: mpsc::UnboundedSender<()>,
+    warned_no_llm: std::sync::atomic::AtomicBool,
+}
+
+impl Daemon {
+    fn cfg(&self) -> &Config {
+        &self.engine.cfg
+    }
+
+    fn set_status(&self, s: Status) {
+        let _ = self.status.send(s);
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        if self.cfg().daemon.notifications {
+            desktop::notify(title, body);
+        }
+    }
+
+    fn state_json(&self) -> serde_json::Value {
+        serde_json::to_value(&*self.status.borrow()).unwrap_or_default()
+    }
+
+    pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
+        let r = match req {
+            Request::Toggle { mode } => self.toggle(mode).await,
+            Request::Start { mode } => self.start(mode).await,
+            Request::Stop => self.stop().await,
+            Request::Cancel => self.cancel().await,
+            Request::Status => Ok("ok".into()),
+            Request::Reload => self.engine.reload_dictionary().map(|_| "dictionary reloaded".into()),
+            Request::Quit => {
+                let _ = self.quit.send(());
+                Ok("bye".into())
+            }
+        };
+        match r {
+            Ok(message) => Response { ok: true, message, state: self.state_json() },
+            Err(e) => Response { ok: false, message: format!("{e:#}"), state: self.state_json() },
+        }
+    }
+
+    async fn toggle(self: &Arc<Self>, mode: Mode) -> Result<String> {
+        let recording = matches!(*self.state.lock().await, State::Recording { .. });
+        if recording {
+            self.stop().await
+        } else {
+            self.start(mode).await
+        }
+    }
+
+    async fn start(self: &Arc<Self>, mode: Mode) -> Result<String> {
+        let mut st = self.state.lock().await;
+        match &*st {
+            State::Recording { mode: m, .. } => return Ok(format!("already recording ({m})")),
+            State::Processing { mode: m } => bail!("busy processing the previous {m}"),
+            State::Idle => {}
+        }
+        if mode == Mode::Fixup && !self.engine.has_llm() {
+            bail!("fixup needs an OpenRouter API key");
+        }
+        let ctx = desktop::focused_window(self.cfg()).await;
+        let rec = Recording::start(&self.cfg().recorder).await?;
+        *st = State::Recording { mode, rec, ctx };
+        drop(st);
+        crate::sound::play(self.cfg(), crate::sound::Cue::Start);
+        self.set_status(Status::Recording { mode });
+        if self.cfg().daemon.notify_recording {
+            self.notify(if mode == Mode::Fixup { "Recording fixup…" } else { "Recording…" }, "Press the key again to stop");
+        }
+        // Safety net: stop at max_seconds.
+        let me = Arc::clone(self);
+        let max = self.cfg().recorder.max_seconds.max(5);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(max)).await;
+            let still = matches!(*me.state.lock().await, State::Recording { .. });
+            if still {
+                let _ = me.stop().await;
+            }
+        });
+        Ok(format!("recording ({mode})"))
+    }
+
+    async fn stop(self: &Arc<Self>) -> Result<String> {
+        let mut st = self.state.lock().await;
+        let prev = std::mem::replace(&mut *st, State::Idle);
+        let (mode, rec, ctx) = match prev {
+            State::Recording { mode, rec, ctx } => (mode, rec, ctx),
+            other => {
+                *st = other;
+                return Ok("not recording".into());
+            }
+        };
+        *st = State::Processing { mode };
+        drop(st);
+        crate::sound::play(self.cfg(), crate::sound::Cue::Stop);
+        self.set_status(Status::Processing { mode });
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let r = match mode {
+                Mode::Dictate => me.process_dictation(rec, ctx).await,
+                Mode::Fixup => me.process_fixup(rec, ctx).await,
+            };
+            *me.state.lock().await = State::Idle;
+            match r {
+                Ok(()) => me.set_status(Status::Idle),
+                Err(e) => {
+                    tracing::error!("{mode} failed: {e:#}");
+                    me.notify(&format!("cheapspr: {mode} failed"), &format!("{e:#}"));
+                    me.set_status(Status::Error { message: format!("{e:#}") });
+                    let me2 = Arc::clone(&me);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        if matches!(*me2.status.borrow(), Status::Error { .. }) {
+                            me2.set_status(Status::Idle);
+                        }
+                    });
+                }
+            }
+        });
+        Ok(format!("processing ({mode})"))
+    }
+
+    async fn cancel(self: &Arc<Self>) -> Result<String> {
+        let mut st = self.state.lock().await;
+        let prev = std::mem::replace(&mut *st, State::Idle);
+        match prev {
+            State::Recording { rec, .. } => {
+                drop(st);
+                rec.cancel().await;
+                crate::sound::play(self.cfg(), crate::sound::Cue::Cancel);
+                self.set_status(Status::Idle);
+                Ok("cancelled".into())
+            }
+            other => {
+                *st = other;
+                Ok("nothing to cancel".into())
+            }
+        }
+    }
+
+    async fn process_dictation(&self, rec: Recording, ctx: WindowCtx) -> Result<()> {
+        let audio = rec.stop().await?;
+        if audio.duration_secs() < 0.3 || audio.rms() < 0.0005 {
+            self.notify("cheapspr", "Nothing recorded (check the microphone)");
+            return Ok(());
+        }
+        let res = self.engine.dictate_audio(&audio, &ctx, "dictate", Depth::Full).await?;
+        if let Some(e) = &res.llm_error {
+            let no_key = !self.engine.has_llm();
+            if !no_key || !self.warned_no_llm.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                self.notify("cheapspr: correction skipped", e);
+            }
+        }
+        if res.final_text.trim().is_empty() {
+            self.notify("cheapspr", "No speech recognized");
+            return Ok(());
+        }
+        let mut text = res.final_text.clone();
+        if self.cfg().output.append_space && !text.ends_with(['\n', ' ']) {
+            text.push(' ');
+        }
+        let now = desktop::focused_window(self.cfg()).await;
+        let target = if now.window_id.is_some() || !now.app_id.is_empty() { now } else { ctx };
+        let delivered = desktop::deliver(self.cfg(), &target, &text, 0).await;
+        crate::trace::write_json_at(
+            res.debug_dir.as_deref(),
+            "delivery.json",
+            &serde_json::json!({"target": target, "text": text, "outcome": match &delivered {
+                Ok(Delivery::Inserted) => "inserted".to_string(),
+                Ok(Delivery::ClipboardOnly) => "clipboard".to_string(),
+                Err(e) => format!("error: {e:#}"),
+            }}),
+        );
+        match delivered {
+            Ok(Delivery::Inserted) => {}
+            Ok(Delivery::ClipboardOnly) => self.notify("Copied to clipboard", &res.final_text),
+            Err(e) => {
+                desktop::clipboard_set(&text).await.ok();
+                return Err(e.context("inserting text (the text is on the clipboard)"));
+            }
+        }
+        self.engine.record_inserted(res.id, &text);
+        *self.last.lock().await = Some(LastOutput { dictation_id: res.id, window_id: target.window_id, inserted: text });
+        Ok(())
+    }
+
+    async fn process_fixup(&self, rec: Recording, ctx: WindowCtx) -> Result<()> {
+        let audio = rec.stop().await?;
+        if audio.duration_secs() < 0.3 || audio.rms() < 0.0005 {
+            self.notify("cheapspr", "Nothing recorded for the fixup");
+            return Ok(());
+        }
+        let last = self.last.lock().await.clone();
+        let target = last.as_ref().map(|l| l.dictation_id);
+        let res = self.engine.fixup_audio(&audio, &ctx, target).await?;
+        let mut text = res.text.clone();
+        if self.cfg().output.append_space && !text.is_empty() && !text.ends_with(['\n', ' ']) {
+            text.push(' ');
+        }
+        let now = desktop::focused_window(self.cfg()).await;
+        let same_window = match &last {
+            Some(l) => l.window_id.is_some() && l.window_id == now.window_id,
+            None => false,
+        };
+        let explanation = if res.outcome.explanation.is_empty() { res.text.clone() } else { res.outcome.explanation.clone() };
+        crate::trace::write_json_at(
+            res.debug_dir.as_deref(),
+            "delivery.json",
+            &serde_json::json!({"target": now, "text": text, "replace_previous": same_window, "previous": last.as_ref().map(|l| &l.inserted)}),
+        );
+        if same_window && self.cfg().output.method != "clipboard" {
+            let back = last.as_ref().map(|l| char_len(&l.inserted)).unwrap_or(0);
+            desktop::deliver(self.cfg(), &now, &text, back).await?;
+            self.notify("Fixed", &explanation);
+        } else {
+            desktop::clipboard_set(&text).await?;
+            self.notify("Fixed text copied to clipboard", &format!("Focus changed, so nothing was replaced. {explanation}"));
+        }
+        self.engine.record_inserted(res.id, &text);
+        *self.last.lock().await = Some(LastOutput { dictation_id: res.id, window_id: now.window_id, inserted: text });
+        Ok(())
+    }
+}
+
+/// Number of cursor steps the text occupies (CRLF counts once).
+fn char_len(s: &str) -> usize {
+    s.replace("\r\n", "\n").chars().count()
+}
+
+// ------------------------------------------------------------------- socket
+
+async fn serve_conn(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
+    let (r, mut w) = stream.into_split();
+    let mut lines = BufReader::new(r).lines();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<Request>(&line) {
+            Ok(req) => daemon.handle(req).await,
+            Err(e) => Response { ok: false, message: format!("bad request: {e}"), state: serde_json::Value::Null },
+        };
+        let mut out = serde_json::to_string(&resp)?;
+        out.push('\n');
+        w.write_all(out.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// Send one request to the running daemon and wait for its answer. Blocking std I/O on purpose:
+/// hotkeys run this for every press, so it must not pay for an async runtime.
+pub fn send(cfg: &Config, req: &Request) -> Result<Response> {
+    use std::io::{BufRead, Write};
+    let path = cfg.socket_path();
+    let mut stream = std::os::unix::net::UnixStream::connect(&path)
+        .with_context(|| format!("connecting to {} — is `cheapspr daemon` running?", path.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut line = serde_json::to_string(req)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    let mut resp = String::new();
+    match std::io::BufReader::new(stream).read_line(&mut resp) {
+        Ok(0) => bail!("daemon closed the connection"),
+        Ok(_) => Ok(serde_json::from_str(&resp)?),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+            bail!("daemon did not answer")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn bind_socket(path: &Path) -> Result<UnixListener> {
+    if path.exists() {
+        if UnixStream::connect(path).await.is_ok() {
+            bail!("another cheapspr daemon is already running ({})", path.display());
+        }
+        std::fs::remove_file(path).ok();
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    let l = UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).ok();
+    }
+    Ok(l)
+}
+
+pub async fn run(cfg: Config) -> Result<()> {
+    let notifications = cfg.daemon.notifications;
+    let notifier: crate::engine::Notifier = Arc::new(move |t: &str, b: &str| {
+        tracing::info!("{t}: {b}");
+        if notifications {
+            desktop::notify(t, b);
+        }
+    });
+    let engine = Engine::new(cfg.clone(), notifier)?;
+    let socket = cfg.socket_path();
+    let listener = bind_socket(&socket).await?;
+
+    // Dictionary TOML view: apply edits made while we were not running, then watch.
+    if cfg.dictionary_toml_path().exists() {
+        match engine.sync_toml_if_changed() {
+            Ok(Some(rep)) => tracing::info!("dictionary file synced: {rep}"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("dictionary file not applied: {e:#}"),
+        }
+    } else {
+        engine.write_toml_view();
+    }
+
+    let (status_tx, status_rx) = watch::channel(Status::Idle);
+    let (quit_tx, mut quit_rx) = mpsc::unbounded_channel();
+    let daemon = Arc::new(Daemon {
+        engine: engine.clone(),
+        state: Mutex::new(State::Idle),
+        last: Mutex::new(None),
+        status: status_tx,
+        quit: quit_tx,
+        warned_no_llm: Default::default(),
+    });
+
+    if !engine.has_llm() {
+        tracing::warn!("no OpenRouter API key: dictation works but without LLM correction; fixup is disabled");
+    }
+
+    // Preload the ASR model in the background.
+    {
+        let e = engine.clone();
+        let d = daemon.clone();
+        tokio::spawn(async move {
+            if let Err(err) = e.preload().await {
+                tracing::error!("loading ASR model: {err:#}");
+                d.notify("cheapspr: ASR model failed to load", &format!("{err:#}"));
+            }
+        });
+    }
+
+    // Dictionary file watcher.
+    {
+        let e = engine.clone();
+        let d = daemon.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                match e.sync_toml_if_changed() {
+                    Ok(Some(rep)) => d.notify("Dictionary updated", &rep.to_string()),
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!("dictionary file: {err:#}");
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // HTTP API.
+    if cfg.server.enabled {
+        let e = engine.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::server::serve(e).await {
+                tracing::error!("HTTP API: {err:#}");
+            }
+        });
+    }
+
+    // Tray.
+    #[cfg(feature = "tray")]
+    if cfg.daemon.tray {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Request>();
+        match crate::tray::spawn(cfg.clone(), status_rx.clone(), cmd_tx).await {
+            Ok(()) => {
+                let d = daemon.clone();
+                tokio::spawn(async move {
+                    while let Some(req) = cmd_rx.recv().await {
+                        let resp = d.handle(req).await;
+                        if !resp.ok {
+                            d.notify("cheapspr", &resp.message);
+                        }
+                    }
+                });
+            }
+            Err(e) => tracing::warn!("tray unavailable: {e:#}"),
+        }
+    }
+    let _ = &status_rx;
+
+    tracing::info!("daemon ready; socket {}", socket.display());
+    loop {
+        tokio::select! {
+            acc = listener.accept() => {
+                match acc {
+                    Ok((stream, _)) => {
+                        let d = daemon.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = serve_conn(d, stream).await {
+                                tracing::debug!("rpc connection: {e:#}");
+                            }
+                        });
+                    }
+                    Err(e) => tracing::warn!("accept: {e}"),
+                }
+            }
+            _ = quit_rx.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+            _ = sigterm() => break,
+        }
+    }
+    std::fs::remove_file(&socket).ok();
+    tracing::info!("daemon stopped");
+    Ok(())
+}
+
+async fn sigterm() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut s) => {
+            s.recv().await;
+        }
+        Err(_) => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_wire_format() {
+        let r: Request = serde_json::from_str(r#"{"cmd":"toggle","mode":"fixup"}"#).unwrap();
+        assert!(matches!(r, Request::Toggle { mode: Mode::Fixup }));
+        assert_eq!(serde_json::to_string(&Request::Cancel).unwrap(), r#"{"cmd":"cancel"}"#);
+        assert_eq!(char_len("ab\r\nc"), 4);
+    }
+}
