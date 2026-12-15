@@ -3,13 +3,13 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 use crate::config::Config;
 use crate::desktop::{self, Delivery};
@@ -156,6 +156,13 @@ impl Daemon {
         if mode == Mode::Dictate {
             self.engine.prepare_correction();
         }
+        // The speech model may have been unloaded while idle.
+        let engine = Arc::clone(&self.engine);
+        tokio::spawn(async move {
+            if let Err(e) = engine.preload().await {
+                tracing::warn!("loading the speech model: {e:#}");
+            }
+        });
         self.set_status(Status::Recording { mode });
         if self.cfg().daemon.notify_recording {
             self.notify(if mode == Mode::Fixup { "Recording fixup…" } else { "Recording…" }, "Press the key again to stop");
@@ -191,11 +198,12 @@ impl Daemon {
             c.finish(self.cfg(), Cue::Stop);
         }
         self.set_status(Status::Processing { mode });
+        let stopped = Instant::now();
         let me = Arc::clone(self);
         tokio::spawn(async move {
             let r = match mode {
-                Mode::Dictate => me.process_dictation(rec, ctx).await,
-                Mode::Fixup => me.process_fixup(rec, ctx).await,
+                Mode::Dictate => me.process_dictation(rec, ctx, stopped).await,
+                Mode::Fixup => me.process_fixup(rec, ctx, stopped).await,
             };
             me.engine.release_correction();
             *me.state.lock().await = State::Idle;
@@ -239,13 +247,36 @@ impl Daemon {
         }
     }
 
-    async fn process_dictation(&self, rec: Recording, ctx: WindowCtx) -> Result<()> {
+    /// Insert a dictation into the focused window. Returns the window, the inserted text and the outcome.
+    async fn deliver_dictation(&self, ctx: &WindowCtx, text: &str, stopped: Instant) -> (WindowCtx, String, Result<Delivery>) {
+        let mut text = text.to_string();
+        if self.cfg().output.append_space && !text.ends_with(['\n', ' ']) {
+            text.push(' ');
+        }
+        let now = desktop::focused_window(self.cfg()).await;
+        let target = if now.window_id.is_some() || !now.app_id.is_empty() { now } else { ctx.clone() };
+        let outcome = desktop::deliver(self.cfg(), &target, &text, 0, stopped).await;
+        (target, text, outcome)
+    }
+
+    async fn process_dictation(&self, rec: Recording, ctx: WindowCtx, stopped: Instant) -> Result<()> {
         let audio = rec.stop().await?;
         if audio.duration_secs() < 0.3 || audio.rms() < 0.0005 {
             self.notify("cheapspr", "Nothing recorded (check the microphone)");
             return Ok(());
         }
-        let res = self.engine.dictate_audio(&audio, &ctx, "dictate", Depth::Full).await?;
+        // Insert the text while the model is still listing its corrections.
+        let (tx, early) = oneshot::channel();
+        let (res, delivered) = tokio::join!(
+            self.engine.dictate_audio_early(&audio, &ctx, "dictate", Depth::Full, Some(tx)),
+            async {
+                match early.await {
+                    Ok(text) if !text.trim().is_empty() => Some(self.deliver_dictation(&ctx, &text, stopped).await),
+                    _ => None,
+                }
+            }
+        );
+        let res = res?;
         if let Some(e) = &res.llm_error {
             let unavailable = self.engine.correct_unavailable().is_some();
             if !unavailable || !self.warned_no_llm.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -256,13 +287,10 @@ impl Daemon {
             self.notify("cheapspr", "No speech recognized");
             return Ok(());
         }
-        let mut text = res.final_text.clone();
-        if self.cfg().output.append_space && !text.ends_with(['\n', ' ']) {
-            text.push(' ');
-        }
-        let now = desktop::focused_window(self.cfg()).await;
-        let target = if now.window_id.is_some() || !now.app_id.is_empty() { now } else { ctx };
-        let delivered = desktop::deliver(self.cfg(), &target, &text, 0).await;
+        let (target, text, delivered) = match delivered {
+            Some(d) => d,
+            None => self.deliver_dictation(&ctx, &res.final_text, stopped).await,
+        };
         crate::trace::write_json_at(
             res.debug_dir.as_deref(),
             "delivery.json",
@@ -285,7 +313,7 @@ impl Daemon {
         Ok(())
     }
 
-    async fn process_fixup(&self, rec: Recording, ctx: WindowCtx) -> Result<()> {
+    async fn process_fixup(&self, rec: Recording, ctx: WindowCtx, stopped: Instant) -> Result<()> {
         let audio = rec.stop().await?;
         if audio.duration_secs() < 0.3 || audio.rms() < 0.0005 {
             self.notify("cheapspr", "Nothing recorded for the fixup");
@@ -311,7 +339,7 @@ impl Daemon {
         );
         if same_window && self.cfg().output.method != "clipboard" {
             let back = last.as_ref().map(|l| char_len(&l.inserted)).unwrap_or(0);
-            desktop::deliver(self.cfg(), &now, &text, back).await?;
+            desktop::deliver(self.cfg(), &now, &text, back, stopped).await?;
             self.notify("Fixed", &explanation);
         } else {
             desktop::clipboard_set(&text).await?;
@@ -545,6 +573,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.sounds.enabled = false;
         cfg.llm.correct.enabled = false;
+        cfg.asr.backend = "openai".into(); // nothing to preload
         cfg.daemon.notifications = false;
         cfg.daemon.window_provider = "none".into();
         cfg.recorder.command = vec!["sleep".into(), "60".into()];

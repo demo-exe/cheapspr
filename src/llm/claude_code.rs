@@ -141,27 +141,28 @@ impl ClaudeCode {
     }
 
     /// A 400 can mean that this CLI or model does not accept `NO_THINKING`.
-    async fn retry_thinking(&self, e: anyhow::Error, args: &[String], message: &str) -> Result<Value> {
+    async fn retry_thinking(&self, e: anyhow::Error, args: &[String], message: &str, partial: OnPartial<'_>) -> Result<Value> {
         if !e.to_string().contains("API Error: 400") {
             return Err(e);
         }
         tracing::warn!("{e:#}; retrying with thinking enabled");
-        self.spawn(args, &[])?.ask(message).await
+        self.spawn(args, &[])?.ask(message, partial).await
     }
 
-    /// One message in, the structured output out.
-    pub async fn ask(&self, args: &[String], message: &str, timeout: Duration) -> Result<Value> {
+    /// One message in, the structured output out. `partial` sees the output's JSON text as it
+    /// grows, if `args` contain `--include-partial-messages`.
+    pub async fn ask(&self, args: &[String], message: &str, timeout: Duration, partial: OnPartial<'_>) -> Result<Value> {
         let warm = self.warm.lock().unwrap_or_else(|e| e.into_inner()).take();
         let run = async {
             if let Some((_, mut s)) = warm.filter(|(a, _)| a == args) {
-                match s.ask(message).await {
+                match s.ask(message, partial).await {
                     Err(e) if !s.got_result() => tracing::debug!("prepared claude session failed, starting another: {e:#}"),
-                    Err(e) => return self.retry_thinking(e, args, message).await,
+                    Err(e) => return self.retry_thinking(e, args, message, partial).await,
                     r => return r,
                 }
             }
-            match self.spawn(args, NO_THINKING)?.ask(message).await {
-                Err(e) => self.retry_thinking(e, args, message).await,
+            match self.spawn(args, NO_THINKING)?.ask(message, partial).await {
+                Err(e) => self.retry_thinking(e, args, message, partial).await,
                 r => r,
             }
         };
@@ -177,6 +178,9 @@ impl ClaudeCode {
 /// so the request body is overridden. The context edits have to go too: they require thinking.
 const NO_THINKING: &[(&str, &str)] =
     &[("CLAUDE_CODE_EXTRA_BODY", r#"{"thinking":{"type":"disabled"},"context_management":{"edits":[]}}"#)];
+
+/// Called with the incomplete JSON received so far.
+pub type OnPartial<'a> = &'a mut (dyn FnMut(&str) + Send);
 
 pub struct Session {
     _child: Child,
@@ -199,9 +203,24 @@ impl Session {
 
     /// The `result` event that ends the current turn, or an error if the turn failed. Cancel safe.
     pub async fn result(&mut self) -> Result<Value> {
+        self.result_streaming(&mut |_| ()).await
+    }
+
+    async fn result_streaming(&mut self, partial: OnPartial<'_>) -> Result<Value> {
+        let mut json = String::new();
         while let Some(line) = self.lines.next_line().await? {
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             let kind = v["type"].as_str().unwrap_or_default();
+            if kind == "stream_event" {
+                let event = &v["event"];
+                if event["type"] == "content_block_start" {
+                    json.clear();
+                } else if let Some(piece) = event["delta"]["partial_json"].as_str() {
+                    json.push_str(piece);
+                    partial(&json);
+                }
+                continue;
+            }
             if matches!(kind, "assistant" | "user" | "result" | "rate_limit_event") || v["subtype"] == "init" {
                 self.log.push(v.clone());
             }
@@ -221,9 +240,9 @@ impl Session {
         bail!("claude exited without an answer: {}", if err.is_empty() { "no error output" } else { &err })
     }
 
-    async fn ask(&mut self, message: &str) -> Result<Value> {
+    async fn ask(&mut self, message: &str, partial: OnPartial<'_>) -> Result<Value> {
         self.send(message).await?;
-        self.result().await
+        self.result_streaming(partial).await
     }
 
     fn got_result(&self) -> bool {

@@ -4,7 +4,7 @@
 //! build-time dependencies on desktop libraries and other backends are easy to add.
 
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::AsyncWriteExt;
@@ -232,14 +232,15 @@ pub enum Delivery {
 
 /// Insert `text` into the focused application according to `output.method`.
 /// `select_back` first selects that many characters to the left (fixup replacement).
-pub async fn deliver(cfg: &Config, ctx: &WindowCtx, text: &str, select_back: usize) -> Result<Delivery> {
+/// `hotkey` is when the user last pressed a hotkey, whose modifiers must be up before keys are injected.
+pub async fn deliver(cfg: &Config, ctx: &WindowCtx, text: &str, select_back: usize, hotkey: Instant) -> Result<Delivery> {
     let out = &cfg.output;
     if out.method == "clipboard" {
         clipboard_set(text).await?;
         return Ok(Delivery::ClipboardOnly);
     }
     let inj = pick_injector(out)?;
-    tokio::time::sleep(Duration::from_millis(out.pre_inject_delay_ms)).await;
+    tokio::time::sleep_until((hotkey + Duration::from_millis(out.pre_inject_delay_ms)).into()).await;
     if select_back > 0 {
         press_chord(inj, "shift+left", select_back).await?;
     }

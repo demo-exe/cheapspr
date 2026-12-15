@@ -315,7 +315,7 @@ pub struct OutputConfig {
     pub restore_delay_ms: u64,
     /// Append a space after the inserted text so consecutive dictations don't run together.
     pub append_space: bool,
-    /// Delay before injecting keys (lets modifier keys from the hotkey be released).
+    /// Minimum time between the stop hotkey and injected keys (lets its modifier keys be released).
     pub pre_inject_delay_ms: u64,
 }
 

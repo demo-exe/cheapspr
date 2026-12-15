@@ -81,7 +81,7 @@ terminal_paste_keys = "ctrl+shift+v"
 restore_clipboard = true
 restore_delay_ms = 400
 append_space = true
-pre_inject_delay_ms = 120
+pre_inject_delay_ms = 120   # minimum time between the stop hotkey and the paste
 
 [recorder]
 command = ["auto"]       # or e.g. ["pw-record", "--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]

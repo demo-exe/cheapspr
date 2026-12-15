@@ -157,6 +157,7 @@ fn claude_args(cfg: &CorrectConfig) -> Result<Vec<String>> {
         &system_prompt(cfg),
         "--json-schema",
         &schema().to_string(),
+        "--include-partial-messages",
     ]
     .map(str::to_string)
     .to_vec())
@@ -171,11 +172,43 @@ pub fn prepare(llm: &Llm, cfg: &CorrectConfig) {
     }
 }
 
-pub async fn correct(llm: &Llm, cfg: &CorrectConfig, input: &CorrectInput<'_>) -> Result<Correction> {
+/// The "text" value of a partially received correction, once it is complete. Never found when the
+/// model puts another key first; the text is then taken from the full answer.
+fn complete_text(json: &str) -> Option<String> {
+    let rest = json.trim_start().strip_prefix('{')?.trim_start().strip_prefix("\"text\"")?;
+    let rest = rest.trim_start().strip_prefix(':')?;
+    serde_json::Deserializer::from_str(rest).into_iter::<String>().next()?.ok()
+}
+
+/// `on_text` gets the corrected text as soon as it is known, at most once and possibly never. The
+/// returned correction then has that same text, even when the rest of the answer fails to arrive.
+pub async fn correct(
+    llm: &Llm,
+    cfg: &CorrectConfig,
+    input: &CorrectInput<'_>,
+    on_text: &mut (dyn FnMut(&str) + Send),
+) -> Result<Correction> {
     let timeout = Duration::from_secs(cfg.timeout_secs.max(2));
     if cfg.backend == Backend::Subscription {
-        let v = llm.claude.ask(&claude_args(cfg)?, &build_user_message(input), timeout).await?;
-        return Ok(serde_json::from_value(v)?);
+        let mut early: Option<String> = None;
+        let mut partial = |json: &str| {
+            if early.is_none() {
+                early = complete_text(json);
+                if let Some(t) = &early {
+                    on_text(t);
+                }
+            }
+        };
+        let answer = llm.claude.ask(&claude_args(cfg)?, &build_user_message(input), timeout, &mut partial).await;
+        let answer = answer.and_then(|v| Ok(serde_json::from_value::<Correction>(v)?));
+        return match (early, answer) {
+            (Some(text), Ok(c)) => Ok(Correction { text, ..c }),
+            (Some(text), Err(e)) => {
+                tracing::warn!("the list of corrections is missing: {e:#}");
+                Ok(Correction { text, changes: vec![] })
+            }
+            (None, answer) => answer,
+        };
     }
     let body = json!({
         "model": cfg.model,
@@ -198,6 +231,16 @@ pub async fn correct(llm: &Llm, cfg: &CorrectConfig, input: &CorrectInput<'_>) -
 mod tests {
     use super::*;
     use crate::dict::{AnnotatedCandidate, AnnotatedSpan};
+
+    #[test]
+    fn text_is_taken_only_when_complete() {
+        assert_eq!(complete_text(""), None);
+        assert_eq!(complete_text(r#"{"text": "Zażółć"#), None);
+        assert_eq!(complete_text(r#"{"text": "a \"b\\"#), None);
+        assert_eq!(complete_text(r#"{"text": "a \"b\" \u0142""#).unwrap(), "a \"b\" ł");
+        assert_eq!(complete_text(r#"{ "text":"x","changes":[{"from"#).unwrap(), "x");
+        assert_eq!(complete_text(r#"{"changes": [], "text": "x"}"#), None);
+    }
 
     #[test]
     fn message_contains_all_parts() {

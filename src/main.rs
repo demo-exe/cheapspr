@@ -379,6 +379,7 @@ async fn run(cli: Cli) -> Result<()> {
                 tokio::spawn(async move { e.preload().await })
             };
             let a = record_until_enter(&cfg).await?;
+            let stopped = std::time::Instant::now();
             preload.await??;
             let mut ctx = cli_ctx(&opts);
             if paste {
@@ -386,7 +387,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let r = engine.dictate_audio(&a, &ctx, "cli", Depth::parse(&opts.stage)).await?;
             if paste {
-                desktop::deliver(&cfg, &ctx, &r.final_text, 0).await?;
+                desktop::deliver(&cfg, &ctx, &r.final_text, 0, stopped).await?;
                 engine.record_inserted(r.id, &r.final_text);
             } else {
                 print_result(&r, &opts)?;

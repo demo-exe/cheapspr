@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 use crate::asr::Asr;
 use crate::audio::{trim_silence, Audio};
@@ -173,6 +174,19 @@ impl Engine {
     // -------------------------------------------------------------- dictation
 
     pub async fn dictate_audio(&self, audio: &Audio, ctx: &WindowCtx, kind: &str, depth: Depth) -> Result<DictationResult> {
+        self.dictate_audio_early(audio, ctx, kind, depth, None).await
+    }
+
+    /// Like `dictate_audio`, but sends the final text to `early` as soon as it is known, which can
+    /// be before the result is complete. `early` is dropped unused if that does not happen.
+    pub async fn dictate_audio_early(
+        &self,
+        audio: &Audio,
+        ctx: &WindowCtx,
+        kind: &str,
+        depth: Depth,
+        early: Option<oneshot::Sender<String>>,
+    ) -> Result<DictationResult> {
         let trace = Trace::current_or_start(&self.cfg, kind);
         if let Some(t) = &trace {
             t.audio("audio.wav", audio);
@@ -186,7 +200,7 @@ impl Engine {
             let t0 = Instant::now();
             let asr = self.asr.transcribe(&audio, &terms).await?;
             let timings = json!({"asr_ms": t0.elapsed().as_millis() as u64});
-            self.process_text(&asr.text, ctx, kind, depth, audio.duration_secs() as f64, &asr.backend, timings).await
+            self.process_text_early(&asr.text, ctx, kind, depth, audio.duration_secs() as f64, &asr.backend, timings, early).await
         };
         let r = Trace::scope(trace.clone(), run).await;
         self.release_correction();
@@ -205,8 +219,23 @@ impl Engine {
         asr_backend: &str,
         timings: Value,
     ) -> Result<DictationResult> {
+        self.process_text_early(raw, ctx, kind, depth, audio_secs, asr_backend, timings, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_text_early(
+        &self,
+        raw: &str,
+        ctx: &WindowCtx,
+        kind: &str,
+        depth: Depth,
+        audio_secs: f64,
+        asr_backend: &str,
+        timings: Value,
+        early: Option<oneshot::Sender<String>>,
+    ) -> Result<DictationResult> {
         let trace = Trace::current_or_start(&self.cfg, kind);
-        let run = self.process_text_inner(raw, ctx, kind, depth, audio_secs, asr_backend, timings);
+        let run = self.process_text_inner(raw, ctx, kind, depth, audio_secs, asr_backend, timings, early);
         let mut r = Trace::scope(trace.clone(), run).await;
         if let Ok(res) = &mut r {
             res.debug_dir = trace.as_ref().map(|t| t.dir.clone());
@@ -225,6 +254,7 @@ impl Engine {
         audio_secs: f64,
         asr_backend: &str,
         mut timings: Value,
+        mut early: Option<oneshot::Sender<String>>,
     ) -> Result<DictationResult> {
         let raw = raw.trim().to_string();
         let t_dict = Instant::now();
@@ -257,7 +287,15 @@ impl Engine {
                     window_title: &ctx.title,
                     recent: &recent,
                 };
-                match correct::correct(&self.llm, &self.cfg.llm.correct, &input).await {
+                let mut on_text = |text: &str| {
+                    timings["llm_text_ms"] = json!(t_llm.elapsed().as_millis() as u64);
+                    if plausible_correction(&raw, text) {
+                        if let Some(tx) = early.take() {
+                            let _ = tx.send(strip_json_residue(&raw, text));
+                        }
+                    }
+                };
+                match correct::correct(&self.llm, &self.cfg.llm.correct, &input, &mut on_text).await {
                     Ok(c) => {
                         if plausible_correction(&raw, &c.text) {
                             final_text = strip_json_residue(&raw, &c.text);
