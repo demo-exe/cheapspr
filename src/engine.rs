@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
+use cheapspr_phonetics::tokenize::exact_key;
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -14,8 +15,9 @@ use crate::asr::Asr;
 use crate::audio::{trim_silence, Audio};
 use crate::config::Config;
 use crate::db::{Db, Dictation, Term};
-use crate::dict::{self, Annotation, Dictionary};
+use crate::dict::{self, AnnotatedSpan, Annotation, Dictionary};
 use crate::llm::Llm;
+use crate::pairs::{self, Pair, Vote};
 use crate::trace::Trace;
 use crate::llm::correct::{self, Correction, CorrectInput};
 use crate::llm::fixup::{self, FixupInput, FixupOutcome, Toolbox, UpsertInput};
@@ -95,10 +97,11 @@ pub struct Engine {
     pub cfg: Config,
     db: Mutex<Db>,
     dict: RwLock<Dictionary>,
+    /// Held while a change goes to the DB and then to `dict`, so that both see the same order.
+    dict_writes: Mutex<()>,
     asr: Asr,
     llm: Llm,
     notifier: Notifier,
-    last_toml: Mutex<Option<String>>,
 }
 
 pub fn http_client() -> reqwest::Client {
@@ -126,10 +129,10 @@ impl Engine {
             cfg,
             db: Mutex::new(db),
             dict: RwLock::new(dict),
+            dict_writes: Mutex::new(()),
             asr,
             llm,
             notifier,
-            last_toml: Mutex::new(None),
         }))
     }
 
@@ -343,6 +346,9 @@ impl Engine {
             db.bump_term_uses(&used)?;
             Ok(id)
         })?;
+        if correction.is_some() && llm_error.is_none() && pairs::learns_from(kind) {
+            self.learn(pairs::correction_votes(&raw, &annotation.spans, &final_text));
+        }
         Ok(DictationResult {
             id,
             raw,
@@ -354,6 +360,18 @@ impl Engine {
             timings,
             debug_dir: None,
         })
+    }
+
+    /// Store the outcome of suggestions and use it from the next dictation on.
+    fn learn(&self, votes: Vec<(Pair, Vote)>) {
+        let _w = self.dict_writes.lock().unwrap_or_else(|e| e.into_inner());
+        for (pair, vote) in votes {
+            match self.with_db(|db| db.vote(&pair, vote)) {
+                Ok(Some(b)) => self.dict.write().unwrap_or_else(|e| e.into_inner()).set_balance(pair, b),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("scoring a suggestion: {e:#}"),
+            }
+        }
     }
 
     pub fn record_inserted(&self, id: i64, inserted: &str) {
@@ -454,6 +472,9 @@ impl Engine {
             ..Default::default()
         };
         let id = self.with_db(|db| db.insert_dictation(&d))?;
+        if let Ok(spans) = serde_json::from_value::<Vec<AnnotatedSpan>>(prev.annotations.clone()) {
+            self.learn(pairs::fixup_votes(&prev.raw_text, &spans, &prev.final_text, &text));
+        }
         Ok(FixupResult { id, target_id: prev.id, comment_raw: comment_raw.into(), previous_inserted, text, outcome, debug_dir: None })
     }
 
@@ -461,15 +482,18 @@ impl Engine {
 
     /// Store a term (DB + index + TOML view).
     pub fn save_term(&self, t: Term, actor: &str, dictation_id: Option<i64>) -> Result<(Term, bool)> {
+        let _w = self.dict_writes.lock().unwrap_or_else(|e| e.into_inner());
         let (t, changed) = self.with_db(|db| db.upsert_term(t, actor, dictation_id))?;
         if changed {
-            self.dict.write().unwrap_or_else(|e| e.into_inner()).upsert(t.clone());
+            let pairs = self.with_db(|db| db.pairs_of(t.id))?;
+            self.dict.write().unwrap_or_else(|e| e.into_inner()).upsert(t.clone(), pairs);
             self.write_toml_view();
         }
         Ok((t, changed))
     }
 
     pub fn delete_term(&self, id: i64, actor: &str) -> Result<Option<Term>> {
+        let _w = self.dict_writes.lock().unwrap_or_else(|e| e.into_inner());
         let r = self.with_db(|db| db.delete_term(id, actor))?;
         if r.is_some() {
             self.dict.write().unwrap_or_else(|e| e.into_inner()).remove(id);
@@ -480,45 +504,53 @@ impl Engine {
 
     /// Rebuild the in-memory dictionary from the DB.
     pub fn reload_dictionary(&self) -> Result<()> {
-        let terms = self.with_db(|db| db.terms())?;
+        let _w = self.dict_writes.lock().unwrap_or_else(|e| e.into_inner());
+        let (terms, pairs) = self.with_db(|db| Ok((db.terms()?, db.pairs()?)))?;
         let g2p = self.with_dict(|d| d.g2p().clone());
-        let fresh = Dictionary::build(terms, g2p, &self.cfg);
+        let fresh = Dictionary::build(terms, pairs, g2p, &self.cfg);
         *self.dict.write().unwrap_or_else(|e| e.into_inner()) = fresh;
         Ok(())
     }
 
+    /// Make a larger change in one transaction, then bring the index and the TOML view up to date.
+    pub fn change_dictionary<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        let r = self.with_db(|db| db.exclusive(|| f(db)))?;
+        self.reload_dictionary()?;
+        self.write_toml_view();
+        Ok(r)
+    }
+
     pub fn write_toml_view(&self) {
         let path = self.cfg.dictionary_toml_path();
-        let r = self.with_db(|db| {
-            let text = dict::export_toml(&db.terms()?)?;
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("toml.tmp");
-            std::fs::write(&tmp, &text)?;
-            std::fs::rename(&tmp, &path)?;
-            *self.last_toml.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
-            Ok(())
-        });
-        if let Err(e) = r {
+        if let Err(e) = self.with_db(|db| db.exclusive(|| dict::write_toml_view(db, &path))) {
             tracing::warn!("writing dictionary TOML view: {e:#}");
         }
     }
 
-    /// If the TOML view was edited externally, apply it. Returns a report when something changed.
+    /// Apply edits made to the TOML view. Returns a report when they changed something.
     pub fn sync_toml_if_changed(&self) -> Result<Option<dict::SyncReport>> {
         let path = self.cfg.dictionary_toml_path();
-        let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
-        {
-            let last = self.last_toml.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_deref() == Some(text.as_str()) {
+        let rep = self.with_db(|db| {
+            if !dict::toml_edited(db, &path)? {
                 return Ok(None);
             }
+            db.exclusive(|| {
+                // Another process may have been writing it just now.
+                if !dict::toml_edited(db, &path)? {
+                    return Ok(None);
+                }
+                let rep = dict::sync_toml(db, &path)?;
+                dict::write_toml_view(db, &path)?;
+                Ok(Some(rep))
+            })
+        })?;
+        match rep {
+            Some(rep) if !rep.is_empty() => {
+                self.reload_dictionary()?;
+                Ok(Some(rep))
+            }
+            _ => Ok(None),
         }
-        let rep = self.with_db(|db| dict::sync_toml(db, &path))?;
-        self.reload_dictionary()?;
-        self.write_toml_view();
-        Ok(Some(rep))
     }
 
     // ---------------------------------------------------------------- history
@@ -684,25 +716,10 @@ impl Toolbox for EngineToolbox<'_> {
             t.source = "fixup".into();
             t
         });
-        for v in u.sounds_like.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            if !v.eq_ignore_ascii_case(&t.canonical) && !t.sounds_like.iter().any(|x| x.eq_ignore_ascii_case(v)) {
-                t.sounds_like.push(v.to_string());
-            }
-        }
-        if !u.context.trim().is_empty() {
-            t.context = u.context.trim().to_string();
-        }
-        for l in u.langs {
-            if !t.langs.contains(&l) {
-                t.langs.push(l);
-            }
-        }
-        for tag in u.tags {
-            if !t.tags.contains(&tag) {
-                t.tags.push(tag);
-            }
-        }
+        t.merge(u.sounds_like.clone(), &u.context, u.langs, u.tags);
         let (t, changed) = self.engine.save_term(t, "fixup", Some(self.dictation_id))?;
+        let taught = u.sounds_like.iter().map(|s| exact_key(s)).filter(|h| !h.is_empty() && *h != exact_key(&t.canonical));
+        self.engine.learn(taught.map(|heard| (Pair { term_id: t.id, heard }, Vote::FixupAccept)).collect());
         if changed {
             let variants = if t.sounds_like.is_empty() { String::new() } else { format!(" ← {}", t.sounds_like.join(", ")) };
             let verb = if is_new { "Learned" } else { "Updated" };

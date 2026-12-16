@@ -6,6 +6,7 @@
 
 pub mod asr;
 pub mod audio;
+pub mod commands;
 pub mod config;
 pub mod daemon;
 pub mod db;
@@ -14,6 +15,7 @@ pub mod dict;
 pub mod engine;
 pub mod llm;
 pub mod models;
+pub mod pairs;
 pub mod recorder;
 pub mod server;
 pub mod sound;

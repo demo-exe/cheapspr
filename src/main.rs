@@ -1,16 +1,15 @@
-use std::io::{BufRead, IsTerminal};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use cheapspr::audio;
+use cheapspr::commands::{Command, DictCmd, HistoryCmd};
 use cheapspr::config::{self, Backend, Config};
 use cheapspr::daemon::{self, Mode, Request};
-use cheapspr::db::Term;
 use cheapspr::desktop;
-use cheapspr::dict;
 use cheapspr::engine::{http_client, Depth, DictationResult, Engine, WindowCtx};
 use cheapspr::llm::claude_code::ClaudeCode;
 
@@ -48,9 +47,10 @@ struct PipelineOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Transcribe an audio file (wav/flac/ogg/mp3) through the pipeline
+    /// Transcribe audio files (wav/flac/ogg/mp3) through the pipeline
     Transcribe {
-        file: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
         #[command(flatten)]
         opts: PipelineOpts,
     },
@@ -126,81 +126,6 @@ enum ModeArg {
 }
 
 #[derive(Subcommand)]
-enum DictCmd {
-    /// Add or update a term
-    Add {
-        canonical: String,
-        /// Known mishearing / alternative pronunciation (repeatable)
-        #[arg(short = 'l', long = "like")]
-        like: Vec<String>,
-        /// What the term means (the LLM uses this to judge)
-        #[arg(short, long, default_value = "")]
-        context: String,
-        /// Languages: pl, en (repeatable; default both)
-        #[arg(long = "lang")]
-        langs: Vec<String>,
-        #[arg(long = "tag")]
-        tags: Vec<String>,
-        /// Always replace strong matches without asking the LLM
-        #[arg(long)]
-        force: bool,
-    },
-    /// Remove a term (by canonical spelling or id)
-    Rm { term: String },
-    /// List terms
-    List {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Search terms by text, or by sound with --sounds-like
-    Search {
-        query: String,
-        #[arg(short, long)]
-        sounds_like: bool,
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-    },
-    /// Show which spans of a text sound like dictionary terms (stage 2 only)
-    Match { text: String },
-    /// Show the phonetic readings of a word or phrase
-    Phonemes { text: String },
-    /// Merge terms from a TOML file
-    Import { file: PathBuf },
-    /// Write the dictionary as TOML (stdout or file)
-    Export { file: Option<PathBuf> },
-    /// Open the dictionary in $EDITOR and apply changes
-    Edit,
-    /// Apply edits from the dictionary TOML view
-    Sync,
-    /// Show the change log
-    Log {
-        #[arg(long, default_value_t = 30)]
-        limit: usize,
-    },
-    /// Undo one change-log entry
-    Revert { log_id: i64 },
-}
-
-#[derive(Subcommand)]
-enum HistoryCmd {
-    /// Most recent dictations
-    List {
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Full-text search (or --sounds-like phonetic search)
-    Search {
-        query: String,
-        #[arg(short, long)]
-        sounds_like: bool,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Show one dictation in full
-    Show { id: i64 },
-}
-
-#[derive(Subcommand)]
 enum ModelsCmd {
     /// Download Parakeet (int8) and ONNX Runtime
     Download,
@@ -235,7 +160,8 @@ fn init_logging(verbose: u8, daemon: bool, cfg: &Config) {
         let filter = tracing_subscriber::EnvFilter::try_new(&cfg.debug.log_filter).unwrap_or_else(|_| "info".into());
         Some(tracing_subscriber::fmt::layer().with_writer(std::sync::Mutex::new(f)).with_ansi(false).with_filter(filter))
     });
-    tracing_subscriber::registry().with(stderr).with(file.flatten()).init();
+    // Fails when already set up: `dict edit` without a daemon runs two commands.
+    let _ = tracing_subscriber::registry().with(stderr).with(file.flatten()).try_init();
 }
 
 fn cli_notifier() -> cheapspr::engine::Notifier {
@@ -309,14 +235,6 @@ async fn record_until_enter(cfg: &Config) -> Result<audio::Audio> {
     rec.stop().await
 }
 
-fn find_term(engine: &Engine, key: &str) -> Result<Term> {
-    let t = engine.with_db(|db| match key.parse::<i64>() {
-        Ok(id) => db.term(id),
-        Err(_) => db.term_by_canonical(key),
-    })?;
-    t.ok_or_else(|| anyhow!("no term {key:?}"))
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     // Hotkey commands: one request over the socket. Skip the runtime, logging and trace pruning.
@@ -324,7 +242,89 @@ fn main() -> Result<()> {
         let cfg = Config::load(cli.config.as_deref())?;
         return daemon_cmd(&cfg, req);
     }
+    match cli.cmd {
+        Cmd::Dict { cmd } => return dict_cmd(&DataClient::new(cli.config, cli.verbose)?, cmd),
+        Cmd::History { cmd } => return print(&DataClient::new(cli.config, cli.verbose)?.run(Command::History(cmd))?),
+        _ => {}
+    }
     tokio::runtime::Runtime::new()?.block_on(run(cli))
+}
+
+/// Runs dictionary and history commands in the daemon, or here when it does not serve our database.
+struct DataClient {
+    cfg: Config,
+    custom_config: bool,
+    verbose: u8,
+}
+
+impl DataClient {
+    fn new(config: Option<PathBuf>, verbose: u8) -> Result<DataClient> {
+        Ok(DataClient { cfg: Config::load(config.as_deref())?, custom_config: config.is_some(), verbose })
+    }
+
+    fn run(&self, cmd: Command) -> Result<String> {
+        // `--config` is how matcher settings are tried out, and the daemon has its own.
+        let here = self.custom_config && matches!(&cmd, Command::Dict(c) if c.uses_matcher());
+        if !here {
+            if let Some(out) = daemon::run_command(&self.cfg, &cmd)? {
+                return Ok(out);
+            }
+        }
+        init_logging(self.verbose, false, &self.cfg);
+        let rt = tokio::runtime::Runtime::new()?;
+        let _guard = rt.enter();
+        cmd.run(&*Engine::new(self.cfg.clone(), cli_notifier())?)
+    }
+}
+
+fn print(text: &str) -> Result<()> {
+    match std::io::stdout().write_all(text.as_bytes()) {
+        // the reader had enough, e.g. `| head`
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => Ok(r?),
+    }
+}
+
+fn dict_cmd(client: &DataClient, mut cmd: DictCmd) -> Result<()> {
+    if let DictCmd::Import { file, text } = &mut cmd {
+        *text = std::fs::read_to_string(&*file).with_context(|| format!("reading {}", file.display()))?;
+    }
+    match cmd {
+        DictCmd::Edit => edit_dictionary(client),
+        DictCmd::Export { file: Some(f) } => {
+            let text = client.run(Command::Dict(DictCmd::Export { file: None }))?;
+            std::fs::write(&f, text).with_context(|| format!("writing {}", f.display()))
+        }
+        cmd => print(&client.run(Command::Dict(cmd))?),
+    }
+}
+
+fn edit_dictionary(client: &DataClient) -> Result<()> {
+    let base = client.run(Command::Dict(DictCmd::Export { file: None }))?;
+    let path = client.cfg.db_path().with_file_name(format!("dictionary-edit-{}.toml", std::process::id()));
+    std::fs::write(&path, &base)?;
+    let var = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let editor = var("VISUAL").or_else(|| var("EDITOR")).unwrap_or_else(|| "vi".into());
+    let edit = || -> Result<String> {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("sh")
+            .arg(&path)
+            .status()
+            .context("starting editor")?;
+        if !status.success() {
+            bail!("editor exited with {status}");
+        }
+        let text = std::fs::read_to_string(&path)?;
+        if text == base {
+            return Ok("no changes\n".into());
+        }
+        client.run(Command::Dict(DictCmd::Apply { base: base.clone(), text }))
+    };
+    let out = edit().with_context(|| format!("nothing was changed; your edits are in {}", path.display()))?;
+    std::fs::remove_file(&path).ok();
+    print(&out)
 }
 
 fn daemon_request(cmd: &Cmd) -> Option<Request> {
@@ -361,11 +361,13 @@ async fn run(cli: Cli) -> Result<()> {
     cheapspr::trace::prune(&cfg);
 
     match cli.cmd {
-        Cmd::Transcribe { file, opts } => {
+        Cmd::Transcribe { files, opts } => {
             let engine = Engine::new(cfg, cli_notifier())?;
-            let a = tokio::task::spawn_blocking(move || audio::decode_file(&file)).await??;
-            let r = engine.dictate_audio(&a, &cli_ctx(&opts), "cli", Depth::parse(&opts.stage)).await?;
-            print_result(&r, &opts)?;
+            for file in files {
+                let a = tokio::task::spawn_blocking(move || audio::decode_file(&file)).await??;
+                let r = engine.dictate_audio(&a, &cli_ctx(&opts), "cli", Depth::parse(&opts.stage)).await?;
+                print_result(&r, &opts)?;
+            }
         }
         Cmd::Correct { text, opts } => {
             let engine = Engine::new(cfg, cli_notifier())?;
@@ -396,6 +398,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Fixup { comment, audio: audio_file, id, json } => {
+            let daemon_cfg = cfg.clone();
             let engine = Engine::new(cfg, cli_notifier())?;
             let ctx = WindowCtx::default();
             let r = match (comment, audio_file) {
@@ -406,6 +409,8 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 (None, None) => bail!("give a comment text or --audio FILE"),
             };
+            // It may have taught the dictionary something that a running daemon does not know yet.
+            let _ = daemon::send(&daemon_cfg, &Request::Reload);
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
@@ -434,9 +439,7 @@ async fn run(cli: Cli) -> Result<()> {
             });
             cheapspr::server::serve(engine).await?;
         }
-        Cmd::Toggle { .. } | Cmd::Cancel | Cmd::Quit | Cmd::Status => unreachable!("handled in main"),
-        Cmd::Dict { cmd } => dict_cmd(cfg, cmd).await?,
-        Cmd::History { cmd } => history_cmd(cfg, cmd)?,
+        Cmd::Toggle { .. } | Cmd::Cancel | Cmd::Quit | Cmd::Status | Cmd::Dict { .. } | Cmd::History { .. } => unreachable!("handled in main"),
         Cmd::Models { cmd: ModelsCmd::Download } => {
             let http = http_client();
             cheapspr::models::download_onnxruntime(&http).await?;
@@ -459,197 +462,6 @@ async fn run(cli: Cli) -> Result<()> {
             ConfigCmd::Show => println!("{}", toml::to_string_pretty(&cfg)?),
         },
         Cmd::Doctor => doctor(&cfg).await,
-    }
-    Ok(())
-}
-
-async fn dict_cmd(cfg: Config, cmd: DictCmd) -> Result<()> {
-    let engine = Engine::new(cfg.clone(), cli_notifier())?;
-    match cmd {
-        DictCmd::Add { canonical, like, context, langs, tags, force } => {
-            let mut t = engine.with_db(|db| db.term_by_canonical(&canonical))?.unwrap_or_else(|| Term::new(&canonical));
-            for l in like {
-                if !t.sounds_like.iter().any(|x| x.eq_ignore_ascii_case(&l)) {
-                    t.sounds_like.push(l);
-                }
-            }
-            if !context.is_empty() {
-                t.context = context;
-            }
-            if !langs.is_empty() {
-                t.langs = langs;
-            }
-            for tag in tags {
-                if !t.tags.contains(&tag) {
-                    t.tags.push(tag);
-                }
-            }
-            if force {
-                t.force = true;
-            }
-            let (t, changed) = engine.save_term(t, "user", None)?;
-            println!("{} #{} {}", if changed { "saved" } else { "unchanged" }, t.id, t.canonical);
-            notify_daemon(&cfg);
-        }
-        DictCmd::Rm { term } => {
-            let t = find_term(&engine, &term)?;
-            engine.delete_term(t.id, "user")?;
-            println!("removed #{} {}", t.id, t.canonical);
-            notify_daemon(&cfg);
-        }
-        DictCmd::List { json } => {
-            let terms = engine.with_db(|db| db.terms())?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&terms)?);
-            } else {
-                for t in terms {
-                    let like = if t.sounds_like.is_empty() { String::new() } else { format!(" ~ {}", t.sounds_like.join(", ")) };
-                    println!("#{:<4} {}{}  — {}", t.id, t.canonical, like, t.context);
-                }
-            }
-        }
-        DictCmd::Search { query, sounds_like, limit } => {
-            if sounds_like {
-                for (t, s, form) in engine.with_dict(|d| d.sounds_like(&query, limit)) {
-                    println!("{s:.2}  {} (via {form})  — {}", t.canonical, t.context);
-                }
-            } else {
-                for t in engine.with_dict(|d| d.text_search(&query, limit)) {
-                    println!("#{:<4} {}  — {}", t.id, t.canonical, t.context);
-                }
-            }
-        }
-        DictCmd::Match { text } => {
-            let ann = engine.with_dict(|d| d.annotate(&text));
-            println!("{}", serde_json::to_string_pretty(&ann)?);
-        }
-        DictCmd::Phonemes { text } => {
-            let g2p = engine.with_dict(|d| d.g2p().clone());
-            for r in cheapspr_phonetics::phrase_readings(g2p.as_ref(), &text, &[]) {
-                println!("{:?}\t{:?}\t/{}/", r.lang, r.source, r.phones);
-            }
-        }
-        DictCmd::Import { file } => {
-            let rep = engine.with_db(|db| dict::import_toml(db, &file, "import"))?;
-            engine.reload_dictionary()?;
-            engine.write_toml_view();
-            println!("{rep}");
-            notify_daemon(&cfg);
-        }
-        DictCmd::Export { file } => {
-            let text = engine.with_db(|db| dict::export_toml(&db.terms()?))?;
-            match file {
-                Some(f) => std::fs::write(&f, text)?,
-                None => print!("{text}"),
-            }
-        }
-        DictCmd::Edit => {
-            engine.write_toml_view();
-            let path = cfg.dictionary_toml_path();
-            let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).unwrap_or_else(|_| "vi".into());
-            let status = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{editor} \"$1\""))
-                .arg("sh")
-                .arg(&path)
-                .status()
-                .context("starting editor")?;
-            if !status.success() {
-                bail!("editor exited with {status}");
-            }
-            let rep = engine.with_db(|db| dict::sync_toml(db, &path))?;
-            engine.write_toml_view();
-            println!("{rep}");
-            notify_daemon(&cfg);
-        }
-        DictCmd::Sync => {
-            let rep = engine.with_db(|db| dict::sync_toml(db, &cfg.dictionary_toml_path()))?;
-            engine.write_toml_view();
-            println!("{rep}");
-            notify_daemon(&cfg);
-        }
-        DictCmd::Log { limit } => {
-            for e in engine.with_db(|db| db.term_log(limit))? {
-                let name = e.after.as_ref().or(e.before.as_ref()).map(|t| t.canonical.clone()).unwrap_or_default();
-                let detail = match (&e.before, &e.after) {
-                    (Some(b), Some(a)) => describe_diff(b, a),
-                    _ => String::new(),
-                };
-                println!(
-                    "#{:<5} {}  {:<7} {:<6} {}{}{}",
-                    e.id,
-                    &e.at[..19.min(e.at.len())],
-                    e.action,
-                    e.actor,
-                    name,
-                    detail,
-                    e.dictation_id.map(|d| format!("  (dictation #{d})")).unwrap_or_default()
-                );
-            }
-        }
-        DictCmd::Revert { log_id } => {
-            let msg = engine.with_db(|db| db.revert_log(log_id))?;
-            engine.reload_dictionary()?;
-            engine.write_toml_view();
-            println!("{msg}");
-            notify_daemon(&cfg);
-        }
-    }
-    Ok(())
-}
-
-fn describe_diff(b: &Term, a: &Term) -> String {
-    let mut parts = Vec::new();
-    if b.canonical != a.canonical {
-        parts.push(format!("renamed from {:?}", b.canonical));
-    }
-    let added: Vec<&String> = a.sounds_like.iter().filter(|x| !b.sounds_like.contains(x)).collect();
-    if !added.is_empty() {
-        parts.push(format!("+like {added:?}"));
-    }
-    if b.context != a.context {
-        parts.push(format!("context {:?}", a.context));
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", parts.join(", "))
-    }
-}
-
-/// Tell a running daemon to reload the dictionary (ignore if it is not running).
-fn notify_daemon(cfg: &Config) {
-    let _ = daemon::send(cfg, &Request::Reload);
-}
-
-fn history_cmd(cfg: Config, cmd: HistoryCmd) -> Result<()> {
-    let engine = Engine::new(cfg, cli_notifier())?;
-    let line = |d: &cheapspr::db::Dictation, score: Option<f32>| {
-        let s = score.map(|s| format!("{s:.2} ")).unwrap_or_default();
-        let when = d.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
-        println!("#{:<5} {s}{when} [{}{}] {}", d.id, d.kind, if d.app_id.is_empty() { String::new() } else { format!(" {}", d.app_id) }, d.final_text);
-    };
-    match cmd {
-        HistoryCmd::List { limit } => {
-            for d in engine.with_db(|db| db.recent(limit))?.iter().rev() {
-                line(d, None);
-            }
-        }
-        HistoryCmd::Search { query, sounds_like, limit } => {
-            if sounds_like {
-                for (s, d) in engine.history_sounds_like(&query, limit)? {
-                    line(&d, Some(s));
-                }
-            } else {
-                for d in engine.with_db(|db| db.search_text(&query, limit))? {
-                    line(&d, None);
-                }
-            }
-        }
-        HistoryCmd::Show { id } => {
-            let d = engine.with_db(|db| db.dictation(id))?.ok_or_else(|| anyhow!("no dictation #{id}"))?;
-            println!("{}", serde_json::to_string_pretty(&d)?);
-        }
     }
     Ok(())
 }

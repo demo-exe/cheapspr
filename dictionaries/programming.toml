@@ -1,0 +1,88 @@
+# Programming words that Parakeet often mishears and Claude Haiku does not repair by itself.
+# Load with `cheapspr dict import dictionaries/programming.toml`.
+# Words that sound like everyday ones (Vite, Vue, async, Rust) are left out: they would be
+# suggested far too often. Add those yourself if you say them a lot.
+
+[[term]]
+canonical = "kubectl"
+sounds_like = ["cube tool", "kube control", "cube CTL"]
+context = "Kubernetes command line tool (kubectl get pods)"
+tags = ["programming"]
+
+[[term]]
+canonical = "etcd"
+sounds_like = ["etc."]
+context = "Distributed key-value store used by Kubernetes"
+tags = ["programming"]
+
+[[term]]
+canonical = "Redis"
+sounds_like = ["readies", "reddis"]
+context = "In-memory database, used as a cache or queue"
+tags = ["programming"]
+
+[[term]]
+canonical = "Postgres"
+sounds_like = ["posters", "post grass"]
+context = "PostgreSQL database"
+tags = ["programming"]
+
+[[term]]
+canonical = "stdin"
+sounds_like = ["SD in", "STD in", "standard in"]
+context = "Standard input of a program"
+tags = ["programming"]
+
+[[term]]
+canonical = "stdout"
+sounds_like = ["SD out", "STD out", "ST note", "standard out"]
+context = "Standard output of a program"
+tags = ["programming"]
+
+[[term]]
+canonical = "stderr"
+sounds_like = ["SD there", "ST there", "STD err", "standard err"]
+context = "Standard error output of a program"
+tags = ["programming"]
+
+[[term]]
+canonical = "segfault"
+sounds_like = ["SAG fault", "seg fault"]
+context = "Crash caused by an invalid memory access"
+tags = ["programming"]
+
+[[term]]
+canonical = "nullptr"
+sounds_like = ["null pointer", "null putter"]
+context = "Null pointer in C++"
+tags = ["programming"]
+
+[[term]]
+canonical = "regex"
+sounds_like = ["rejects", "reg ex"]
+context = "Regular expression"
+tags = ["programming"]
+
+[[term]]
+canonical = "OAuth"
+sounds_like = ["O off", "O auth", "Outh"]
+context = "Login and authorization protocol"
+tags = ["programming"]
+
+[[term]]
+canonical = "zsh"
+sounds_like = ["VSH", "Z shell", "ZSH"]
+context = "Unix shell"
+tags = ["programming"]
+
+[[term]]
+canonical = "Grafana"
+sounds_like = ["graph on a", "graphana"]
+context = "Dashboards for metrics and logs"
+tags = ["programming"]
+
+[[term]]
+canonical = "Golang"
+sounds_like = ["go lang"]
+context = "The Go programming language"
+tags = ["programming"]

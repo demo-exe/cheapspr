@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::db::{Db, Term};
+use crate::pairs::{penalty, Pair, PairStat};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnnotatedCandidate {
@@ -78,12 +79,16 @@ pub struct Dictionary {
     index: PhoneticIndex,
     g2p: Arc<dyn G2p>,
     opts: MatchOptions,
+    /// Accept/reject balance of suggestions: term id → heard words → balance.
+    balances: HashMap<i64, HashMap<String, i64>>,
 }
 
 impl Dictionary {
-    pub fn build(terms: Vec<Term>, g2p: Arc<dyn G2p>, cfg: &Config) -> Dictionary {
+    pub fn build(terms: Vec<Term>, pairs: Vec<PairStat>, g2p: Arc<dyn G2p>, cfg: &Config) -> Dictionary {
         let mut index = PhoneticIndex::new(g2p.clone());
         let mut map = HashMap::new();
+        let forms: Vec<String> = terms.iter().flat_map(Term::forms).collect();
+        index.prepare(forms.iter().map(String::as_str));
         for t in terms {
             index.insert(t.id, &t.forms(), &parse_langs(&t.langs));
             map.insert(t.id, t);
@@ -95,11 +100,36 @@ impl Dictionary {
             max_candidates_per_span: d.max_candidates_per_span,
             max_spans: d.max_spans,
         };
-        Dictionary { terms: map, index, g2p, opts }
+        let mut dict = Dictionary { terms: map, index, g2p, opts, balances: HashMap::new() };
+        for p in pairs {
+            dict.set_balance(Pair { term_id: p.term_id, heard: p.heard }, p.balance);
+        }
+        dict
     }
 
     pub fn load(db: &Db, cfg: &Config) -> Result<Dictionary> {
-        Ok(Self::build(db.terms()?, make_g2p(cfg), cfg))
+        Ok(Self::build(db.terms()?, db.pairs()?, make_g2p(cfg), cfg))
+    }
+
+    /// See `PhoneticIndex::prepare`.
+    pub fn prepare<'a>(&self, texts: impl IntoIterator<Item = &'a str>) {
+        self.index.prepare(texts);
+    }
+
+    pub fn set_balance(&mut self, pair: Pair, balance: i64) {
+        self.balances.entry(pair.term_id).or_default().insert(pair.heard, balance);
+    }
+
+    fn penalty(&self, term_id: i64, heard: &str) -> f32 {
+        if self.terms.get(&term_id).is_some_and(|t| t.force) {
+            return 0.0;
+        }
+        self.balances.get(&term_id).and_then(|m| m.get(heard)).map_or(0.0, |b| penalty(*b))
+    }
+
+    /// Whether `heard` on its own still gets the term as a suggestion.
+    pub fn suggests(&self, heard: &str, term_id: i64) -> bool {
+        self.annotate(heard).spans.iter().any(|s| s.text == heard && s.candidates.iter().any(|c| c.term_id == term_id))
     }
 
     pub fn g2p(&self) -> &Arc<dyn G2p> {
@@ -130,7 +160,8 @@ impl Dictionary {
         v.into_iter().map(|x| x.1).collect()
     }
 
-    pub fn upsert(&mut self, t: Term) {
+    pub fn upsert(&mut self, t: Term, pairs: Vec<PairStat>) {
+        self.balances.insert(t.id, pairs.into_iter().map(|p| (p.heard, p.balance)).collect());
         self.index.remove(t.id);
         self.index.insert(t.id, &t.forms(), &parse_langs(&t.langs));
         self.terms.insert(t.id, t);
@@ -139,6 +170,7 @@ impl Dictionary {
     pub fn remove(&mut self, id: i64) {
         self.index.remove(id);
         self.terms.remove(&id);
+        self.balances.remove(&id);
     }
 
     pub fn annotate(&self, text: &str) -> Annotation {
@@ -147,7 +179,7 @@ impl Dictionary {
         }
         let spans: Vec<AnnotatedSpan> = self
             .index
-            .find(text, &self.opts)
+            .find_with_penalty(text, &self.opts, |id, heard| self.penalty(id, heard))
             .into_iter()
             .map(|s| AnnotatedSpan {
                 byte_start: s.byte_start,
@@ -237,7 +269,7 @@ struct TomlFile {
     terms: Vec<TomlTerm>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct TomlTerm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<i64>,
@@ -299,6 +331,12 @@ pub struct SyncReport {
     pub deleted: usize,
 }
 
+impl SyncReport {
+    pub fn is_empty(&self) -> bool {
+        self.added + self.updated + self.deleted == 0
+    }
+}
+
 impl std::fmt::Display for SyncReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} added, {} updated, {} deleted", self.added, self.updated, self.deleted)
@@ -316,14 +354,18 @@ fn toml_to_term(tt: &TomlTerm, base: Option<&Term>) -> Term {
     t
 }
 
-/// Merge terms from a TOML file into the DB (never deletes).
-pub fn import_toml(db: &Db, path: &Path, actor: &str) -> Result<SyncReport> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+/// Merge terms from a TOML file into the DB. Only adds: existing terms keep their note, mishearings,
+/// languages and tags.
+pub fn import_toml(db: &Db, text: &str, actor: &str) -> Result<SyncReport> {
     let mut rep = SyncReport::default();
-    for tt in parse_toml(&text)? {
+    for tt in parse_toml(text)? {
         let base = db.term_by_canonical(&tt.canonical)?;
         let existed = base.is_some();
-        let (_, changed) = db.upsert_term(toml_to_term(&tt, base.as_ref()), actor, None)?;
+        let mut t = base.unwrap_or_else(|| Term::new(&tt.canonical));
+        let context = if t.context.is_empty() { tt.context.as_str() } else { "" };
+        t.merge(tt.sounds_like, context, tt.langs, tt.tags);
+        t.force |= tt.force;
+        let (_, changed) = db.upsert_term(t, actor, None)?;
         if changed {
             if existed {
                 rep.updated += 1
@@ -338,12 +380,23 @@ pub fn import_toml(db: &Db, path: &Path, actor: &str) -> Result<SyncReport> {
 /// Make the DB match the TOML file exactly (adds, updates and deletes).
 pub fn sync_toml(db: &Db, path: &Path) -> Result<SyncReport> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let wanted = parse_toml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    apply_toml(db, &text, None).with_context(|| format!("applying {}", path.display()))
+}
+
+/// Make the DB match an edited dictionary. With `base`, the text the edit started from, only the
+/// differences to it are applied, so that changes made during the edit survive.
+pub fn apply_toml(db: &Db, text: &str, base: Option<&str>) -> Result<SyncReport> {
+    let wanted = parse_toml(text)?;
+    let started_from = base.map(parse_toml).transpose()?;
     let current = db.terms()?;
     let mut rep = SyncReport::default();
     let mut keep: Vec<i64> = Vec::new();
     for tt in &wanted {
         if tt.canonical.trim().is_empty() {
+            continue;
+        }
+        if started_from.as_ref().is_some_and(|b| b.contains(tt)) {
+            keep.extend(tt.id);
             continue;
         }
         let base = match tt.id {
@@ -362,7 +415,8 @@ pub fn sync_toml(db: &Db, path: &Path) -> Result<SyncReport> {
         }
     }
     for t in current {
-        if !keep.contains(&t.id) {
+        let was_there = started_from.as_ref().is_none_or(|b| b.iter().any(|x| x.id == Some(t.id)));
+        if was_there && !keep.contains(&t.id) {
             db.delete_term(t.id, "toml")?;
             rep.deleted += 1;
         }
@@ -370,20 +424,101 @@ pub fn sync_toml(db: &Db, path: &Path) -> Result<SyncReport> {
     Ok(rep)
 }
 
+const VIEW_KEY: &str = "toml_view";
+
+/// Whether the TOML view has been edited since cheapspr last wrote it.
+pub fn toml_edited(db: &Db, path: &Path) -> Result<bool> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Ok(false) };
+    Ok(db.meta(VIEW_KEY)?.as_deref() != Some(text.as_str()))
+}
+
+/// Call inside `Db::exclusive`: other processes compare the file with the stored copy.
 pub fn write_toml_view(db: &Db, path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let text = export_toml(&db.terms()?)?;
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text)?;
+    std::fs::write(&tmp, &text)?;
     std::fs::rename(&tmp, path)?;
-    Ok(())
+    db.set_meta(VIEW_KEY, &text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_pair_disappears_alone() {
+        let mut cfg = Config::default();
+        cfg.dictionary.g2p = "rules".into();
+        let mut t = Term::new("Orca");
+        t.id = 1;
+        let mut d = Dictionary::build(vec![t], vec![], make_g2p(&cfg), &cfg);
+        let score = |d: &Dictionary, w: &str| {
+            let a = d.annotate(&format!("does the {w} with"));
+            a.spans.first().map(|s| (s.text.clone(), s.candidates[0].score))
+        };
+        let pair = || Pair { term_id: 1, heard: "orka".into() };
+        let (text, before) = score(&d, "orka").unwrap();
+        assert_eq!(text, "orka");
+        let other = score(&d, "orko").unwrap();
+        d.set_balance(pair(), 2);
+        assert!((before - score(&d, "orka").unwrap().1 - 0.06).abs() < 1e-4);
+        d.set_balance(pair(), 20);
+        // nor does a longer span around it take its place
+        assert_eq!(score(&d, "orka"), None);
+        assert_eq!(score(&d, "orko").unwrap(), other);
+        assert!(!d.suggests("orka", 1) && d.suggests("orko", 1));
+    }
+
+    #[test]
+    fn only_outside_edits_count_and_import_merges() {
+        let dir = std::env::temp_dir().join(format!("cheapspr-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let view = dir.join("view.toml");
+        let db = Db::open_in_memory().unwrap();
+        assert!(!toml_edited(&db, &view).unwrap());
+        let mut t = Term::new("Ansible");
+        t.merge(vec!["ann sible".into()], "automation", vec![], vec!["infra".into()]);
+        db.upsert_term(t, "user", None).unwrap();
+        write_toml_view(&db, &view).unwrap();
+        // a term saved by another process whose view is not written yet
+        db.upsert_term(Term::new("Nginx"), "user", None).unwrap();
+        assert!(!toml_edited(&db, &view).unwrap());
+        std::fs::write(&view, std::fs::read_to_string(&view).unwrap() + "\n").unwrap();
+        assert!(toml_edited(&db, &view).unwrap());
+
+        let import = "[[term]]\ncanonical = \"ansible\"\nsounds_like = [\"Ann sible\", \"and cyble\"]\ncontext = \"other\"\n";
+        let rep = import_toml(&db, import, "import").unwrap();
+        assert_eq!((rep.added, rep.updated), (0, 1));
+        let t = db.term_by_canonical("Ansible").unwrap().unwrap();
+        assert_eq!((t.canonical.as_str(), t.context.as_str()), ("Ansible", "automation"));
+        assert_eq!((t.sounds_like, t.tags), (vec!["ann sible".to_string(), "and cyble".into()], vec!["infra".to_string()]));
+        assert!(import_toml(&db, import, "import").unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn applying_an_edit_keeps_what_changed_meanwhile() {
+        let db = Db::open_in_memory().unwrap();
+        for c in ["Ansible", "Nginx", "Loki"] {
+            db.upsert_term(Term::new(c), "user", None).unwrap();
+        }
+        let base = export_toml(&db.terms().unwrap()).unwrap();
+        // learned while the editor was open
+        db.upsert_term(Term::new("Haiku"), "fixup", None).unwrap();
+        let mut loki = db.term_by_canonical("Loki").unwrap().unwrap();
+        loki.context = "logs".into();
+        db.upsert_term(loki, "fixup", None).unwrap();
+        let edited: Vec<&str> = base.split("[[term]]").filter(|b| !b.contains("\"Nginx\"")).collect();
+        let edited = edited.join("[[term]]").replace("\"Ansible\"", "\"Puppet\"");
+        let rep = apply_toml(&db, &edited, Some(&base)).unwrap();
+        assert_eq!((rep.added, rep.updated, rep.deleted), (0, 1, 1));
+        let names: Vec<String> = db.terms().unwrap().into_iter().map(|t| t.canonical).collect();
+        assert_eq!(names, ["Haiku", "Loki", "Puppet"]);
+        assert_eq!(db.term_by_canonical("Loki").unwrap().unwrap().context, "logs");
+    }
 
     #[test]
     fn toml_roundtrip_and_sync() {

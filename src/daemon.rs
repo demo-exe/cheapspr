@@ -1,7 +1,7 @@
 //! Background daemon: hotkey RPC socket (driven by niri key bindings), recording state machine,
 //! text delivery, tray status, dictionary-file watcher and the optional HTTP API.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
+use crate::commands::Command;
 use crate::config::Config;
 use crate::desktop::{self, Delivery};
 use crate::engine::{Depth, Engine, WindowCtx};
@@ -56,6 +57,8 @@ pub enum Request {
     Status,
     Reload,
     Quit,
+    /// A dictionary or history command, for the database at `db`.
+    Run { db: PathBuf, command: Command },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +67,9 @@ pub struct Response {
     pub message: String,
     #[serde(default)]
     pub state: serde_json::Value,
+    /// The daemon serves another database and did not run the command.
+    #[serde(default)]
+    pub other_db: bool,
 }
 
 // Only one State exists, so the size of the Recording variant does not matter.
@@ -128,14 +134,21 @@ impl Daemon {
             Request::Cancel => self.cancel().await,
             Request::Status => Ok("ok".into()),
             Request::Reload => self.engine.reload_dictionary().map(|_| "dictionary reloaded".into()),
+            Request::Run { db, command } => {
+                if db != self.cfg().db_path() {
+                    return Response { ok: false, message: "other database".into(), state: self.state_json(), other_db: true };
+                }
+                let engine = self.engine.clone();
+                tokio::task::spawn_blocking(move || command.run(&engine)).await.unwrap_or_else(|e| Err(e.into()))
+            }
             Request::Quit => {
                 let _ = self.quit.send(());
                 Ok("bye".into())
             }
         };
         match r {
-            Ok(message) => Response { ok: true, message, state: self.state_json() },
-            Err(e) => Response { ok: false, message: format!("{e:#}"), state: self.state_json() },
+            Ok(message) => Response { ok: true, message, state: self.state_json(), other_db: false },
+            Err(e) => Response { ok: false, message: format!("{e:#}"), state: self.state_json(), other_db: false },
         }
     }
 
@@ -460,6 +473,8 @@ fn char_len(s: &str) -> usize {
 
 // ------------------------------------------------------------------- socket
 
+const BAD_REQUEST: &str = "bad request";
+
 async fn serve_conn(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
@@ -469,7 +484,7 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
         }
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(req) => daemon.handle(req).await,
-            Err(e) => Response { ok: false, message: format!("bad request: {e}"), state: serde_json::Value::Null },
+            Err(e) => Response { ok: false, message: format!("{BAD_REQUEST}: {e}"), state: serde_json::Value::Null, other_db: false },
         };
         let mut out = serde_json::to_string(&resp)?;
         out.push('\n');
@@ -481,11 +496,34 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
 /// Send one request to the running daemon and wait for its answer. Blocking std I/O on purpose:
 /// hotkeys run this for every press, so it must not pay for an async runtime.
 pub fn send(cfg: &Config, req: &Request) -> Result<Response> {
-    use std::io::{BufRead, Write};
     let path = cfg.socket_path();
-    let mut stream = std::os::unix::net::UnixStream::connect(&path)
+    let stream = std::os::unix::net::UnixStream::connect(&path)
         .with_context(|| format!("connecting to {} — is `cheapspr daemon` running?", path.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    ask(stream, req, Duration::from_secs(10))
+}
+
+/// Run a command in the daemon and return its output. None when no daemon serves our database.
+pub fn run_command(cfg: &Config, command: &Command) -> Result<Option<String>> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let path = cfg.socket_path();
+    let stream = match std::os::unix::net::UnixStream::connect(&path) {
+        Err(e) if matches!(e.kind(), ConnectionRefused | NotFound) => return Ok(None),
+        r => r.with_context(|| format!("connecting to {}", path.display()))?,
+    };
+    let r = ask(stream, &Request::Run { db: cfg.db_path(), command: command.clone() }, Duration::from_secs(60))?;
+    match r {
+        Response { ok: true, message, .. } => Ok(Some(message)),
+        Response { other_db: true, .. } => Ok(None),
+        Response { message, .. } if message.starts_with(BAD_REQUEST) => {
+            bail!("the running daemon is a different version of cheapspr; restart it (systemctl --user restart cheapspr)")
+        }
+        Response { message, .. } => bail!("{message}"),
+    }
+}
+
+fn ask(mut stream: std::os::unix::net::UnixStream, req: &Request, timeout: Duration) -> Result<Response> {
+    use std::io::{BufRead, Write};
+    stream.set_read_timeout(Some(timeout))?;
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
     stream.write_all(line.as_bytes())?;

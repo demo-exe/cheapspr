@@ -219,7 +219,14 @@ impl EspeakG2p {
                 return lines.into_iter().map(Some).collect();
             }
         }
-        refs.iter().map(|w| self.run_single(w, lang)).collect()
+        // Some word produced no line or several. Halve to isolate it: one process per word is slow.
+        if refs.len() == 1 {
+            return vec![self.run_single(refs[0], lang)];
+        }
+        let (a, b) = refs.split_at(refs.len() / 2);
+        let mut out = self.ipa_batch(a, lang);
+        out.extend(self.ipa_batch(b, lang));
+        out
     }
 }
 

@@ -122,12 +122,20 @@ cheapspr dict add Kubernetes -l "kuber netes" -c "container orchestration"
 cheapspr dict search --sounds-like "wu pe en"     # 0.88  VPN
 cheapspr dict match "spotkanie o wu pe en z tomasem"
 cheapspr dict phonemes "VPN"                       # Pl /fawpɛɛn/   En /vipiɛn/
+cheapspr dict import terms.toml                    # add or extend many terms at once
 cheapspr dict edit                                 # $EDITOR on the TOML view
 cheapspr dict log                                  # every change, incl. ones the fixup agent made
 cheapspr dict revert 17                            # undo one change
 ```
 
-The SQLite database is the source of truth. `~/.local/share/cheapspr/dictionary.toml` is an
+`dictionaries/programming.toml` is an optional starter set of programming words that Parakeet often
+mishears and Haiku does not repair by itself (kubectl, Postgres, stdin, regex, ...). Load it with
+`cheapspr dict import dictionaries/programming.toml`. An import only adds: terms you already have keep
+their note, mishearings and tags.
+
+The SQLite database is the source of truth. `cheapspr dict` and `cheapspr history` run in the daemon;
+without a daemon, or when it uses another data directory, they open the database themselves. After an
+update, restart the daemon before using them. `~/.local/share/cheapspr/dictionary.toml` is an
 editable view: the daemon applies edits within about 2 seconds ("Edit dictionary" in the tray
 opens it). `force = true` on a term replaces strong matches directly, without asking the LLM.
 
@@ -137,6 +145,33 @@ read letter by letter in both languages (V-P-N = "fau-pe-en" / "vee-pee-en"). Gr
 recognized words are then compared to every reading of every term, with an edit distance in which
 similar sounds (p/b, sz/ś/sh, w/v, ł/w, vowels) are cheap to swap. This is why "Thomas" ≈ Tomasz,
 "grafanę" ≈ Grafana, "kuber netes" ≈ Kubernetes and "VBN" ≈ VPN.
+
+### Suggestion scores
+
+cheapspr records whether each suggestion ended up in the text, separately for every pair of heard
+words and term. Every dictation in which Haiku rejects "work" → Orca lowers that pair's score by 0.03,
+until it is below `dictionary.threshold` and no longer suggested. "ork" → Orca is not affected. Accepted
+suggestions raise the score again, and fixups count more than Haiku's choice. Teaching a
+mishearing (`dict add Orca -l work`) clears its score. Terms with `force = true` are not scored, and
+neither are dictations made with the CLI.
+
+```sh
+cheapspr dict pairs                    # counts and score of every pair
+cheapspr dict reset-pairs Orca work    # suggest "work" → Orca again (without "work": all pairs of Orca)
+```
+
+A database without scores gets them from its stored dictations when it is first opened.
+
+### Finding terms with Claude Code
+
+`skills/cheapspr-harvest` is a Claude Code skill that looks for terms in what you wrote or dictated to
+Claude Code in a project and in past corrections, checks which ones the recognizer gets wrong, and adds
+those you approve. The collecting script runs locally, but what it prints (words with short excerpts of
+your messages) becomes part of your Claude Code session. Link it, then run `/cheapspr-harvest` in a project:
+
+```sh
+ln -s "$PWD/skills/cheapspr-harvest" ~/.claude/skills/
+```
 
 ## Testing without a microphone
 
@@ -197,7 +232,9 @@ src/
   main.rs        CLI
   engine.rs      pipeline orchestration, history context, fixup toolbox
   asr/           parakeet.rs (ONNX Runtime, TDT greedy decoding), openai.rs (remote)
+  commands.rs    `dict` and `history` commands, run by the daemon
   dict.rs        dictionary + phonetic index + TOML view
+  pairs.rs       scores of suggestions, from what the final text kept
   llm/           correct.rs (Haiku), fixup.rs (Opus agent), openrouter.rs (Messages API client),
                  claude_code.rs (subscription via the claude CLI), mcp.rs (fixup tools for it)
   daemon.rs      RPC socket, record/process state machine, delivery
@@ -205,7 +242,9 @@ src/
   recorder.rs    pw-record / parecord / arecord capture
   server.rs      OpenAI-compatible HTTP API
   tray.rs        StatusNotifierItem tray (feature "tray")
-  db.rs          SQLite schema: terms, term_log, dictations (+FTS5)
+  db.rs          SQLite schema: terms, term_log, term_pairs, dictations (+FTS5)
+dictionaries/    Starter terms to import
+skills/          Claude Code skill that finds dictionary terms
 crates/phonetics cross-language G2P + sounds-like matching (pure Rust, embedded CMUdict)
 ```
 

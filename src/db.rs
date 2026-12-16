@@ -3,9 +3,12 @@
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
+use cheapspr_phonetics::tokenize::exact_key;
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+
+use crate::pairs::{self, Pair, PairStat, Vote};
 
 const SCHEMA_VERSION: i64 = 1;
 
@@ -25,6 +28,8 @@ CREATE TABLE IF NOT EXISTS terms (
     last_used_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS terms_canonical ON terms(canonical COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 CREATE TABLE IF NOT EXISTS term_log (
     id INTEGER PRIMARY KEY,
@@ -78,6 +83,18 @@ CREATE TRIGGER IF NOT EXISTS dictations_au AFTER UPDATE ON dictations BEGIN
 END;
 "#;
 
+const PAIRS_SCHEMA: &str = r#"
+CREATE TABLE term_pairs (
+    term_id INTEGER NOT NULL REFERENCES terms(id) ON DELETE CASCADE,
+    heard TEXT NOT NULL,            -- normalized ASR words the term was suggested for
+    accepted INTEGER NOT NULL DEFAULT 0,
+    rejected INTEGER NOT NULL DEFAULT 0,
+    balance INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (term_id, heard)
+) WITHOUT ROWID;
+"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Term {
     #[serde(default)]
@@ -115,6 +132,27 @@ impl Term {
             force: false,
             source: default_source(),
             uses: 0,
+        }
+    }
+
+    /// Add what is new. A non-empty `context` replaces the old one.
+    pub fn merge(&mut self, sounds_like: Vec<String>, context: &str, langs: Vec<String>, tags: Vec<String>) {
+        for s in sounds_like {
+            let s = s.trim();
+            let known = |x: &String| x.to_lowercase() == s.to_lowercase();
+            if !s.is_empty() && !known(&self.canonical) && !self.sounds_like.iter().any(known) {
+                self.sounds_like.push(s.to_string());
+            }
+        }
+        if !context.trim().is_empty() {
+            self.context = context.trim().to_string();
+        }
+        for (have, new) in [(&mut self.langs, langs), (&mut self.tags, tags)] {
+            for x in new {
+                if !have.contains(&x) {
+                    have.push(x);
+                }
+            }
         }
     }
 
@@ -248,7 +286,102 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(Db { conn })
+        let db = Db { conn };
+        db.create_pairs().context("scoring past suggestions")?;
+        Ok(db)
+    }
+
+    /// Create the pair scores if missing, filled in from the stored dictations.
+    fn create_pairs(&self) -> Result<()> {
+        const EXISTS: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'term_pairs')";
+        if self.conn.query_row(EXISTS, [], |r| r.get(0))? {
+            return Ok(());
+        }
+        self.exclusive(|| {
+            // Another process may have done it while we waited for the lock.
+            if self.conn.query_row(EXISTS, [], |r| r.get(0))? {
+                return Ok(());
+            }
+            self.conn.execute_batch(PAIRS_SCHEMA)?;
+            let mut st = self.conn.prepare("SELECT * FROM dictations WHERE error = '' ORDER BY id")?;
+            let history: Vec<Dictation> = st.query_map([], dictation_from_row)?.collect::<rusqlite::Result<_>>()?;
+            for (pair, vote) in pairs::replay(&history) {
+                self.vote(&pair, vote)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Run `f` in a transaction that other processes cannot write during. Does not nest.
+    pub fn exclusive<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let r = f();
+        self.conn.execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        r
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute("INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET value = ?2", [key, value])?;
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- pairs
+
+    /// Record the outcome of one suggestion. Returns the new balance, None if the term is gone.
+    pub fn vote(&self, pair: &Pair, vote: Vote) -> Result<Option<i64>> {
+        if self.term(pair.term_id)?.is_none() {
+            return Ok(None);
+        }
+        let key = params![pair.term_id, pair.heard];
+        let old: Option<i64> =
+            self.conn.query_row("SELECT balance FROM term_pairs WHERE term_id = ?1 AND heard = ?2", key, |r| r.get(0)).optional()?;
+        let balance = vote.apply(old.unwrap_or(0));
+        let (acc, rej) = if vote.accepts() { (1, 0) } else { (0, 1) };
+        self.conn.execute(
+            "INSERT INTO term_pairs(term_id, heard, accepted, rejected, balance, updated_at) VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT DO UPDATE SET accepted = accepted + ?3, rejected = rejected + ?4, balance = ?5, updated_at = ?6",
+            params![pair.term_id, pair.heard, acc, rej, balance, now()],
+        )?;
+        Ok(Some(balance))
+    }
+
+    fn query_pairs(&self, term_id: Option<i64>) -> Result<Vec<PairStat>> {
+        let mut st = self.conn.prepare(
+            "SELECT p.*, t.canonical FROM term_pairs p JOIN terms t ON t.id = p.term_id
+             WHERE ?1 IS NULL OR p.term_id = ?1
+             ORDER BY p.balance DESC, p.rejected DESC, p.heard",
+        )?;
+        let rows = st.query_map([term_id], |r| {
+            Ok(PairStat {
+                term_id: r.get("term_id")?,
+                canonical: r.get("canonical")?,
+                heard: r.get("heard")?,
+                accepted: r.get("accepted")?,
+                rejected: r.get("rejected")?,
+                balance: r.get("balance")?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pairs(&self) -> Result<Vec<PairStat>> {
+        self.query_pairs(None)
+    }
+
+    pub fn pairs_of(&self, term_id: i64) -> Result<Vec<PairStat>> {
+        self.query_pairs(Some(term_id))
+    }
+
+    /// Forget the scores of a term, for all heard words or just the given ones.
+    pub fn reset_pairs(&self, term_id: i64, heard: Option<&str>) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM term_pairs WHERE term_id = ?1 AND (?2 IS NULL OR heard = ?2)",
+            params![term_id, heard.map(exact_key)],
+        )?)
     }
 
     // ----------------------------------------------------------------- terms
@@ -318,6 +451,13 @@ impl Db {
                         ts
                     ],
                 )?;
+                if exact_key(&old.canonical) != exact_key(&t.canonical) {
+                    self.reset_pairs(t.id, None)?;
+                }
+                // Teaching a mishearing overrides earlier rejections of it.
+                for form in t.sounds_like.iter().filter(|f| !old.sounds_like.contains(f)) {
+                    self.reset_pairs(t.id, Some(form))?;
+                }
                 self.log(Some(t.id), "update", actor, dictation_id, Some(&old), Some(&t), "")?;
                 Ok((t, true))
             }
@@ -551,6 +691,56 @@ mod tests {
         assert!(db.term(t.id).unwrap().unwrap().sounds_like.is_empty());
         db.revert_log(log[1].id).unwrap(); // revert the add
         assert!(db.term(t.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn pairs_are_filled_from_history_once() {
+        let dir = std::env::temp_dir().join(format!("cheapspr-pairs-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("t.db");
+        let db = Db::open(&path).unwrap();
+        let id = db.upsert_term(Term::new("Orca"), "user", None).unwrap().0.id;
+        let ann = serde_json::json!([{"byte_start": 9, "byte_end": 13, "text": "work", "candidates": [
+            {"term_id": id, "canonical": "Orca", "context": "", "score": 0.87, "matched_form": "Orca",
+             "span_ipa": "", "form_ipa": "", "exact": false, "force": false}]}]);
+        let d = |kind: &str, llm: Option<&str>, fin: &str, parent_id| Dictation {
+            kind: kind.into(),
+            raw_text: "does the work".into(),
+            annotations: ann.clone(),
+            llm_text: llm.map(Into::into),
+            final_text: fin.into(),
+            parent_id,
+            ..Default::default()
+        };
+        db.insert_dictation(&d("cli", Some("Does the work"), "Does the work", None)).unwrap();
+        db.insert_dictation(&d("dictate", None, "does the work", None)).unwrap();
+        db.insert_dictation(&d("dictate", Some("Does the work"), "Does the work", None)).unwrap();
+        let last = db.insert_dictation(&d("dictate", Some("Does the Orca"), "Does the Orca", None)).unwrap();
+        db.insert_dictation(&d("fixup", Some("Does the work"), "Does the work", Some(last))).unwrap();
+        db.conn.execute_batch("DROP TABLE term_pairs").unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let p = Db::open(&path).unwrap().pairs().unwrap();
+            assert_eq!(p.len(), 1);
+            // reject, accept, rejected by the fixup
+            assert_eq!((p[0].heard.as_str(), p[0].accepted, p[0].rejected, p[0].balance), ("work", 1, 2, 5));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn teaching_or_deleting_clears_pairs() {
+        let db = Db::open_in_memory().unwrap();
+        let mut t = db.upsert_term(Term::new("Orca"), "user", None).unwrap().0;
+        for heard in ["work", "ork"] {
+            db.vote(&Pair { term_id: t.id, heard: heard.into() }, Vote::Reject).unwrap();
+        }
+        t.sounds_like.push("Work".into());
+        db.upsert_term(t.clone(), "user", None).unwrap();
+        assert_eq!(db.pairs_of(t.id).unwrap().iter().map(|p| p.heard.clone()).collect::<Vec<_>>(), ["ork"]);
+        db.delete_term(t.id, "user").unwrap();
+        assert!(db.pairs().unwrap().is_empty());
+        assert_eq!(db.vote(&Pair { term_id: t.id, heard: "ork".into() }, Vote::Reject).unwrap(), None);
     }
 
     #[test]

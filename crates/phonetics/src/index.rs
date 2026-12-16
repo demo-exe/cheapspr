@@ -250,6 +250,14 @@ impl PhoneticIndex {
         self.terms.is_empty()
     }
 
+    /// Compute the readings of all words in `forms` at once. The backend may start a process per
+    /// call, so do this before inserting many terms.
+    pub fn prepare<'a>(&self, forms: impl IntoIterator<Item = &'a str>) {
+        let words: Vec<&str> =
+            forms.into_iter().flat_map(|f| tokenize(f).into_iter().map(|t| t.text)).collect();
+        self.token_readings(&words);
+    }
+
     /// Index a term. `forms` = canonical spelling + sounds-like variants; `langs` =
     /// which language readings apply (empty = both). Re-inserting replaces the term.
     pub fn insert(&mut self, term_id: i64, forms: &[String], langs: &[Lang]) {
@@ -349,6 +357,17 @@ impl PhoneticIndex {
 
     /// Find spans of `text` (ASR output) that sound like indexed terms.
     pub fn find(&self, text: &str, opts: &MatchOptions) -> Vec<SpanMatch> {
+        self.find_with_penalty(text, opts, |_, _| 0.0)
+    }
+
+    /// Like `find`, with `penalty(term_id, words)` taken off each score. `words` is the normalized
+    /// span text (see `exact_key`). Exact matches can fall below the threshold this way too.
+    pub fn find_with_penalty(
+        &self,
+        text: &str,
+        opts: &MatchOptions,
+        penalty: impl Fn(i64, &str) -> f32,
+    ) -> Vec<SpanMatch> {
         let toks: Vec<Token> = tokenize(text);
         if toks.is_empty() || self.terms.is_empty() {
             return Vec::new();
@@ -450,10 +469,16 @@ impl PhoneticIndex {
                     continue;
                 }
                 taken.push((i, j));
+                // A span dropped here stays taken, so that "work with" does not replace "work".
+                let p = penalty(tid, &lower[i..=j].join(" "));
+                let score = h.score - p;
+                if p > 0.0 && score < thr {
+                    continue;
+                }
                 let entry = &self.terms[&tid];
                 spans.entry((i, j)).or_default().push(Candidate {
                     term_id: tid,
-                    score: h.score,
+                    score,
                     matched_form: entry.forms[h.form_idx as usize].clone(),
                     span_ipa: Phones(h.span_phones).to_string(),
                     form_ipa: Phones(h.form_phones.to_vec()).to_string(),
